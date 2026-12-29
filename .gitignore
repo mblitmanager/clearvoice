@@ -1,0 +1,31 @@
+# Build artifacts
+/app/target/
+target/
+**/*.rs.bk
+*.pdb
+*.log
+
+# Craft Anything internal artifacts
+/app/src_backup_broken_20261228/
+/app/memory/
+/app/mechanics.json
+/app/build.log
+/app/build_errors.txt
+/capture/
+/checks/
+/inbox/
+/investigation.cany/
+/reference/
+agent-session.jsonl
+build-activity.log
+build.txt
+craft.json
+feed.json
+rebuild_check.txt
+target_info.txt
+transcript.json
+usage.json
+
+# Only keep the final screenshots
+/app/shots/*
+!/app/shots/*_final.png
