@@ -104,4 +104,4 @@ Documentation technique détaillée : [`app/MECHANICS.md`](app/MECHANICS.md).
 
 ## Licence
 
-Aucune licence n'est encore définie pour ce dépôt.
+Distribué sous licence [MIT](LICENSE) © 2026 MBL IT Manager.
