@@ -75,9 +75,6 @@ pub struct Settings {
     pub device_mic: String,
     pub device_speaker: String,
     pub mic_nc: bool,
-    pub speaker_nc: bool,
-    pub echo_cancel: bool,
-    pub voice_cancel: bool,
     pub noise_level: u8,
     pub prefer_ollama: bool,
     pub ollama_url: String,
@@ -91,9 +88,16 @@ pub struct Settings {
     pub include_speakers: bool,
     #[serde(default = "accent_default")]
     pub accent_fix: bool,
-    /// Voice boost applied at the output of the real-time engine, in dB (0..=24).
-    #[serde(default = "boost_default")]
-    pub voice_boost_db: u8,
+    /// VAD-driven automatic gain on the processed voice.
+    #[serde(default = "accent_default")]
+    pub auto_gain: bool,
+    /// Virtual cable used as call output. Empty picks the first detected cable;
+    /// [`NO_CALL_OUTPUT`] keeps local monitoring only.
+    #[serde(default)]
+    pub call_output: String,
+    /// Also play the processed voice locally while it is sent to calls.
+    #[serde(default)]
+    pub monitor_local: bool,
     #[serde(default)]
     pub seed_version: u32,
 }
@@ -102,21 +106,17 @@ fn accent_default() -> bool {
     true
 }
 
-fn boost_default() -> u8 {
-    12
-}
+pub const NO_CALL_OUTPUT: &str = "none";
+const SEED_VERSION: u32 = 3;
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: "light".into(),
             page: "home".into(),
-            device_mic: "Microphone Array (Built-in)".into(),
-            device_speaker: "Speakers (Built-in)".into(),
+            device_mic: String::new(),
+            device_speaker: String::new(),
             mic_nc: true,
-            speaker_nc: true,
-            echo_cancel: true,
-            voice_cancel: true,
             noise_level: 90,
             prefer_ollama: true,
             ollama_url: "http://127.0.0.1:11434".into(),
@@ -129,8 +129,10 @@ impl Default for Settings {
             auto_summarize: true,
             include_speakers: true,
             accent_fix: true,
-            voice_boost_db: 12,
-            seed_version: 1,
+            auto_gain: true,
+            call_output: String::new(),
+            monitor_local: false,
+            seed_version: SEED_VERSION,
         }
     }
 }
@@ -206,104 +208,119 @@ pub fn fmt_clock(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-pub fn sample_meetings(next_id: &mut u64) -> Vec<Meeting> {
-    let mut out = Vec::new();
-
-    let m1 = Meeting {
-        id: *next_id,
-        title: "Point roadmap produit T4".into(),
-        date: format!("{}, {}", date_short(0), time_now_label()),
-        duration_secs: 1560,
-        source: "Micro local + audio système".into(),
-        segments: vec![
-            Segment { speaker: "Alex Chen".into(), start: 0, text: "Good morning everyone. Thanks for joining the Q4 roadmap sync. We have three topics today: the launch date, the beta feedback, and the marketing plan.".into() },
-            Segment { speaker: "Maya Patel".into(), start: 18, text: "The beta feedback is positive overall. Activation improved by twelve percent, but new users are dropping off on the permissions screen.".into() },
-            Segment { speaker: "Alex Chen".into(), start: 41, text: "What do we need to fix before launch?".into() },
-            Segment { speaker: "Maya Patel".into(), start: 48, text: "We need to simplify the permissions screen and add a skip option. I can finish the redesign by Thursday.".into() },
-            Segment { speaker: "Sam Rivera".into(), start: 72, text: "Marketing needs the final feature list by Wednesday so we can prepare the launch announcement and the demo video.".into() },
-            Segment { speaker: "Alex Chen".into(), start: 96, text: "Let's keep the launch date on November 28th. Sam, please share the feature list by Wednesday, and Maya will send the permissions fix by Thursday.".into() },
-            Segment { speaker: "Jordan Lee".into(), start: 128, text: "Customer support flagged one risk: the help center articles are still outdated. That could create a spike in tickets during launch week.".into() },
-            Segment { speaker: "Alex Chen".into(), start: 154, text: "Good catch. Jordan, please update the top ten help articles by next Tuesday. We will submit the app store build on the 20th to leave a buffer.".into() },
-            Segment { speaker: "Sam Rivera".into(), start: 186, text: "Agreed. We will also send a short email to beta customers on Friday with what is changing.".into() },
-            Segment { speaker: "Maya Patel".into(), start: 208, text: "One open question: do we include the calendar integration in the first release or wait for version 4.1?".into() },
-            Segment { speaker: "Alex Chen".into(), start: 220, text: "Let's keep the calendar integration out of the first release. We decided to ship it in version 4.1 so the core experience stays stable.".into() },
-            Segment { speaker: "Jordan Lee".into(), start: 244, text: "That works for support. I will add the 4.1 note to the release FAQ.".into() },
-        ],
-        summary: None,
-    };
-    *next_id += 1;
-    out.push(m1);
-
-    let m2 = Meeting {
-        id: *next_id,
-        title: "Intégration client — Northwind".into(),
-        date: format!("{}, 15:20", date_short(1)),
-        duration_secs: 780,
-        source: "Transcription collée".into(),
-        segments: vec![
-            Segment { speaker: "Priya Nair".into(), start: 0, text: "Thanks for making time today. We want to align on the onboarding plan for Northwind's forty-person sales team.".into() },
-            Segment { speaker: "Lucas Meyer".into(), start: 13, text: "Our goal is to have everyone live before the new quarter starts on January 5th.".into() },
-            Segment { speaker: "Priya Nair".into(), start: 27, text: "We will import the existing contacts first and send welcome emails on Monday.".into() },
-            Segment { speaker: "Lucas Meyer".into(), start: 48, text: "Two concerns came up in the pilot: single sign-on setup took two days, and the training video is too long.".into() },
-            Segment { speaker: "Priya Nair".into(), start: 72, text: "Let's split the training video into three short modules. I will share the script by Friday.".into() },
-            Segment { speaker: "Lucas Meyer".into(), start: 91, text: "Agreed. Northwind will provide the list of admin users by Wednesday, and we will schedule the live training session for December 30th.".into() },
-            Segment { speaker: "Priya Nair".into(), start: 118, text: "We decided to offer two live sessions so the West Coast team can join in the morning. I will send the calendar invites today.".into() },
-        ],
-        summary: None,
-    };
-    *next_id += 1;
-    out.push(m2);
-
-    out
+/// Drop the built-in demo meetings that older versions saved. User imports stay.
+fn strip_demo_meetings(p: &mut Persisted) {
+    p.settings.seed_version = SEED_VERSION;
+    p.meetings.retain(|m| !is_demo_meeting(m));
+    if p.next_id == 0 {
+        p.next_id = 1;
+    }
 }
 
-fn sample_state() -> Persisted {
-    let mut next_id = 100;
-    let mut meetings = sample_meetings(&mut next_id);
-    let settings = Settings::default();
-    for m in meetings.iter_mut() {
-        let sum = crate::llm::summarize(m, &settings.summary_length, settings.include_speakers, "Moteur intégré · extractif", "Généré sur cet appareil");
-        m.summary = Some(sum);
+fn is_demo_meeting(m: &Meeting) -> bool {
+    if m.source.starts_with("Exemple") {
+        return true;
     }
-    Persisted { settings, meetings, next_id }
+    let title = m.title.as_str();
+    if matches!(
+        title,
+        "Q4 Product Roadmap Sync"
+            | "Client Onboarding — Northwind"
+            | "Client Onboarding - Northwind"
+            | "Point roadmap produit T4"
+            | "Intégration client — Northwind"
+            | "Intégration client - Northwind"
+    ) {
+        return true;
+    }
+    let Some(first) = m.segments.first() else { return false };
+    const LEGACY: &[&str] = &[
+        "Good morning everyone. Thanks for joining the Q4 roadmap sync.",
+        "Thanks for making time today. We want to align on the onboarding plan",
+        "Bonjour à tous. Merci de participer au point roadmap du quatrième trimestre.",
+        "Merci d'avoir pris le temps aujourd'hui. Nous voulons nous accorder sur le plan d'intégration",
+    ];
+    LEGACY.iter().any(|l| first.text.starts_with(l))
+}
+
+fn empty_state() -> Persisted {
+    Persisted {
+        settings: Settings::default(),
+        meetings: Vec::new(),
+        next_id: 1,
+    }
+}
+
+fn local_app_data() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn data_dir_override() -> Option<PathBuf> {
+    std::env::var("CLEARVOICE_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("CLEARVOICE_DATA_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Some(dir) = data_dir_override() {
+        return dir;
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("ClearVoice");
-        }
+    if let Some(local) = local_app_data() {
+        return local.join("AlloPro Écoute");
     }
-    PathBuf::from("clearvoice_data")
+    PathBuf::from("allopro_ecoute_data")
+}
+
+fn legacy_state_path() -> Option<PathBuf> {
+    if data_dir_override().is_some() {
+        return None;
+    }
+    local_app_data().map(|local| local.join("ClearVoice").join("state.json"))
 }
 
 pub fn state_path() -> PathBuf {
     data_dir().join("state.json")
 }
 
+/// Path shown in Settings: environment roots stay readable instead of a long absolute path.
+pub fn display_state_path() -> String {
+    let path = state_path();
+    let raw = path.to_string_lossy();
+    if let Some(local) = local_app_data() {
+        let prefix = local.to_string_lossy();
+        if raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            return format!("%LOCALAPPDATA%{}", &raw[prefix.len()..]);
+        }
+    }
+    raw.into_owned()
+}
+
 pub fn fresh_state() -> Persisted {
-    sample_state()
+    empty_state()
+}
+
+fn read_persisted(path: &std::path::Path) -> Option<Persisted> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Persisted>(&text).ok()
 }
 
 pub fn load_state() -> Persisted {
     let path = state_path();
-    match fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<Persisted>(&text) {
-            Ok(mut p) => {
-                if p.settings.seed_version == 0 {
-                    p.settings.seed_version = 1;
-                }
-                p
-            }
-            Err(_) => sample_state(),
-        },
-        Err(_) => sample_state(),
+    let mut loaded = read_persisted(&path);
+    if loaded.is_none() && !path.exists() {
+        if let Some(legacy) = legacy_state_path() {
+            loaded = read_persisted(&legacy);
+        }
     }
+    let mut p = loaded.unwrap_or_else(empty_state);
+    strip_demo_meetings(&mut p);
+    p
 }
 
 pub fn save_state(p: &Persisted) {
@@ -313,5 +330,88 @@ pub fn save_state(p: &Persisted) {
     }
     if let Ok(text) = serde_json::to_string_pretty(p) {
         let _ = fs::write(path, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_load_with_auto_gain() {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        for k in ["auto_gain", "call_output", "monitor_local"] {
+            o.remove(k);
+        }
+        o.insert("voice_boost_db".into(), 12.into());
+        o.insert("echo_cancel".into(), true.into());
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert!(s.auto_gain);
+        assert!(s.call_output.is_empty());
+        assert!(!s.monitor_local);
+    }
+
+    fn meeting(id: u64, title: &str, source: &str, first: &str) -> Meeting {
+        Meeting {
+            id,
+            title: title.into(),
+            date: "test".into(),
+            duration_secs: 10,
+            source: source.into(),
+            segments: vec![Segment {
+                speaker: "Locuteur".into(),
+                start: 0,
+                text: first.into(),
+            }],
+            summary: None,
+        }
+    }
+
+    #[test]
+    fn missing_file_starts_empty() {
+        let p = empty_state();
+        assert!(p.meetings.is_empty());
+        assert_eq!(p.next_id, 1);
+        assert_eq!(p.settings.seed_version, SEED_VERSION);
+    }
+
+    #[test]
+    fn saved_demo_meetings_are_removed() {
+        let mut p = empty_state();
+        p.settings.seed_version = 1;
+        p.meetings = vec![
+            meeting(
+                100,
+                "Q4 Product Roadmap Sync",
+                "Local mic + system audio",
+                "Good morning everyone. Thanks for joining the Q4 roadmap sync.",
+            ),
+            meeting(
+                101,
+                "Client Onboarding — Northwind",
+                "Pasted transcript",
+                "Thanks for making time today. We want to align on the onboarding plan",
+            ),
+            meeting(102, "Appel importé", "Transcription importée", "Le client a confirmé le rappel."),
+        ];
+        strip_demo_meetings(&mut p);
+        assert_eq!(p.meetings.len(), 1);
+        assert_eq!(p.meetings[0].title, "Appel importé");
+        assert_eq!(p.settings.seed_version, SEED_VERSION);
+    }
+
+    #[test]
+    fn default_data_folder_is_allopro() {
+        if data_dir_override().is_some() {
+            return;
+        }
+        let dir = data_dir();
+        assert!(
+            dir.ends_with("AlloPro Écoute") || dir.ends_with("allopro_ecoute_data"),
+            "{}",
+            dir.display()
+        );
+        assert!(!dir.ends_with("ClearVoice"));
     }
 }

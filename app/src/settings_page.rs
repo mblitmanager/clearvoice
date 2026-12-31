@@ -17,6 +17,7 @@ struct SettingsActions {
     open_folder: bool,
     reset_clicked: bool,
     toggle_noise: bool,
+    refresh_devices: bool,
 }
 
 impl ClearVoiceApp {
@@ -54,10 +55,12 @@ impl ClearVoiceApp {
         let avail_h = ui.available_height();
         let mic_opts = self.mic_devices.clone();
         let spk_opts = self.spk_devices.clone();
+        let call_opts = self.call_devices.clone();
+        let route_hint = self.route_hint();
         let status = self.ollama_status.clone();
         let models = self.ollama_models().to_vec();
         let confirm_reset = self.confirm_reset;
-        let path = model::state_path().display().to_string();
+        let path = model::display_state_path();
         let noise_running = self.noise_running();
         let noise_stats = self.noise_stats();
         let noise_error = self.noise_error.clone();
@@ -80,6 +83,8 @@ impl ClearVoiceApp {
                             &mut s,
                             &mic_opts,
                             &spk_opts,
+                            &call_opts,
+                            &route_hint,
                             &mut act,
                             noise_running,
                             &noise_stats,
@@ -126,6 +131,10 @@ impl ClearVoiceApp {
             }
             self.toast("Dossier de données local ouvert");
         }
+        if act.refresh_devices {
+            self.audio.refresh();
+            self.toast("Actualisation des périphériques audio…");
+        }
         if act.toggle_noise {
             self.toggle_noise_engine();
             ui.ctx().request_repaint();
@@ -133,7 +142,7 @@ impl ClearVoiceApp {
         if act.reset_clicked {
             if confirm_reset {
                 self.confirm_reset = false;
-                self.reset_demo_data();
+                self.reset_local_data();
             } else {
                 self.confirm_reset = true;
                 self.toast("Cliquez à nouveau sur Réinitialiser pour confirmer");
@@ -242,17 +251,17 @@ fn theme_tile(ui: &mut Ui, pal: &Palette, w: f32, label: &str, dark_preview: boo
     let prev = egui::Rect::from_min_size(pos2(rect.left() + 9.0, rect.top() + 9.0), vec2(w - 18.0, 44.0));
     let (pbg, psurf, pline, psoft) = if dark_preview {
         (
-            Color32::from_rgb(0x16, 0x18, 0x19),
-            Color32::from_rgb(0x1C, 0x1F, 0x20),
-            Color32::from_rgb(0x3A, 0x3D, 0x3F),
-            Color32::from_rgb(0x9C, 0x8C, 0xFF),
+            Color32::from_rgb(0x14, 0x1B, 0x22),
+            Color32::from_rgb(0x1C, 0x27, 0x33),
+            Color32::from_rgb(0x3A, 0x45, 0x52),
+            Color32::from_rgb(0x2D, 0x6C, 0xB0),
         )
     } else {
         (
-            Color32::from_rgb(0xF4, 0xF4, 0xF7),
-            Color32::from_rgb(0xFE, 0xFE, 0xFE),
-            Color32::from_rgb(0xE2, 0xE2, 0xEA),
-            Color32::from_rgb(0x61, 0x4E, 0xFA),
+            Color32::from_rgb(0xF6, 0xF7, 0xF9),
+            Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            Color32::from_rgb(0xDD, 0xE2, 0xE8),
+            Color32::from_rgb(0x2D, 0x6C, 0xB0),
         )
     };
     p.rect_filled(prev, Rounding::same(7.0), pbg);
@@ -313,6 +322,8 @@ fn audio_card(
     s: &mut Settings,
     mic_opts: &[String],
     spk_opts: &[String],
+    call_opts: &[String],
+    route_hint: &str,
     act: &mut SettingsActions,
     noise_running: bool,
     noise_stats: &crate::noise::NoiseStats,
@@ -321,7 +332,33 @@ fn audio_card(
     card(ui, pal, Icon::Shield, "Audio et réduction du bruit", "Périphériques et intensité de la protection.", |ui| {
         combo_field(ui, pal, "Microphone", Icon::Mic, &mut s.device_mic, mic_opts, "set_mic", act);
         ui.add_space(8.0);
-        combo_field(ui, pal, "Haut-parleur", Icon::Speaker, &mut s.device_speaker, spk_opts, "set_spk", act);
+        combo_field(ui, pal, "Écoute locale", Icon::Speaker, &mut s.device_speaker, spk_opts, "set_spk", act);
+        ui.add_space(8.0);
+        if !call_opts.is_empty() {
+            let (mut sel, opts) = crate::home::call_output_options(&s.call_output, call_opts);
+            let before = sel.clone();
+            combo_field(ui, pal, "Sortie vers les appels", Icon::Speaker, &mut sel, &opts, "set_call", act);
+            if sel != before {
+                s.call_output = crate::home::call_output_value(&sel);
+            }
+            ui.add_space(4.0);
+        }
+        ui.add(egui::Label::new(theme::semi(route_hint, 10.6).color(pal.muted)).wrap());
+        if crate::app::resolve_call_output(&s.call_output, call_opts).is_some() {
+            ui.add_space(6.0);
+            setting_switch_row(
+                ui,
+                pal,
+                "Écoute locale pendant l'appel",
+                "Joue aussi la voix traitée sur la sortie d'écoute locale.",
+                &mut s.monitor_local,
+                act,
+            );
+        }
+        ui.add_space(4.0);
+        if widgets::button_ex(ui, pal, "Actualiser les périphériques", Some(Icon::Refresh), BtnKind::Ghost, true, 26.0, 10.8).clicked() {
+            act.refresh_devices = true;
+        }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(theme::semi("Intensité de la réduction du bruit", 12.0).color(pal.text));
@@ -343,43 +380,13 @@ fn audio_card(
             .color(pal.muted),
         );
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(theme::semi("Boost de la voix", 12.0).color(pal.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let db = s.voice_boost_db;
-                let lab = if db == 0 {
-                    "Normal".to_string()
-                } else {
-                    format!("+{db} dB")
-                };
-                ui.label(theme::semi(lab, 12.2).color(pal.accent));
-            });
-        });
-        ui.add_space(4.0);
-        let mut boost_key = s.voice_boost_db.to_string();
-        let boost_before = boost_key.clone();
-        let w = ui.available_width();
-        segmented(
+        setting_switch_row(
             ui,
             pal,
-            &["0", "12", "24"],
-            &["Normal", "+12 dB", "+24 dB"],
-            &mut boost_key,
-            w,
-        );
-        if boost_key != boost_before {
-            if let Ok(v) = boost_key.parse::<u8>() {
-                s.voice_boost_db = v.min(24);
-                act.persist = true;
-            }
-        }
-        ui.add_space(2.0);
-        ui.label(
-            theme::semi(
-                "Amplifie la voix en sortie du moteur temps réel (limiteur anti-saturation intégré). Normal = volume brut du micro.",
-                10.6,
-            )
-            .color(pal.muted),
+            "Gain automatique de la voix",
+            "Ajuste le volume pendant la parole vers un niveau stable. Un limiteur à anticipation évite la saturation.",
+            &mut s.auto_gain,
+            act,
         );
         ui.add_space(10.0);
         let (dot, text, text_col) = if let Some(err) = noise_error {
@@ -388,9 +395,11 @@ fn audio_card(
             (
                 pal.success,
                 format!(
-                    "RNNoise actif · {} % de bruit retiré · {} % d'activité vocale",
+                    "RNNoise actif · {} % de bruit retiré · {} % d'activité vocale · gain {:+.0} dB · {} coupure(s)",
                     noise_stats.noise_removed,
-                    (noise_stats.vad * 100.0).round() as u32
+                    (noise_stats.vad * 100.0).round() as u32,
+                    noise_stats.gain_db,
+                    noise_stats.underruns
                 ),
                 pal.text,
             )
@@ -413,10 +422,6 @@ fn audio_card(
             if widgets::button_ex(ui, pal, label, Some(icon), kind, true, 28.0, 11.5).clicked() {
                 act.toggle_noise = true;
             }
-            ui.label(
-                theme::semi("Écoutez le micro débruité dans le haut-parleur sélectionné.", 10.4)
-                    .color(pal.muted),
-            );
         });
     });
 }
@@ -431,10 +436,7 @@ fn combo_field(
     salt: &str,
     act: &mut SettingsActions,
 ) {
-    let mut opts: Vec<String> = options.to_vec();
-    if !opts.iter().any(|o| o == value) {
-        opts.insert(0, value.clone());
-    }
+    let opts: Vec<String> = options.to_vec();
     ui.label(theme::semi(label, 10.6).color(pal.muted));
     ui.add_space(3.0);
     let w = ui.available_width();
@@ -448,7 +450,7 @@ fn combo_field(
             ui.horizontal(|ui| {
                 widgets::icon_tile(ui, icon, 24.0, pal.surface, pal.accent);
                 ui.add_space(2.0);
-                let selected = value.clone();
+                let selected = if value.is_empty() { "Aucun périphérique".to_string() } else { value.clone() };
                 egui::ComboBox::from_id_salt(salt)
                     .width((ui.available_width() - 2.0).max(80.0))
                     .selected_text(theme::semi(selected, 12.0).color(pal.text))
@@ -528,7 +530,7 @@ fn notes_card(ui: &mut Ui, pal: &Palette, s: &mut Settings, act: &mut SettingsAc
             ui,
             pal,
             "Résumer automatiquement",
-            "Lance le moteur intégré dès qu'un enregistrement s'arrête.",
+            "Lance le moteur intégré dès qu'une transcription est importée.",
             &mut s.auto_summarize,
             act,
         );
@@ -733,7 +735,7 @@ fn storage_card(ui: &mut Ui, pal: &Palette, path: &str, confirm_reset: bool, act
         ui.add(
             egui::Label::new(
                 theme::semi(
-                    "Réunions, transcriptions, résumés et préférences tiennent dans ce seul fichier JSON. La mesure audio n'enregistre ni ne stocke aucun son. Sans compte, sans analyse, sans envoi.",
+                    "Réunions, transcriptions, résumés et préférences tiennent dans ce seul fichier JSON. Aucun son n'est enregistré sur le disque. Sans compte, sans analyse, sans envoi.",
                     10.7,
                 )
                 .color(pal.muted),
@@ -748,7 +750,7 @@ fn storage_card(ui: &mut Ui, pal: &Palette, path: &str, confirm_reset: bool, act
             if widgets::button_ex(
                 ui,
                 pal,
-                if confirm_reset { "Confirmer la réinitialisation" } else { "Réinitialiser les exemples" },
+                if confirm_reset { "Confirmer la réinitialisation" } else { "Effacer les notes locales" },
                 Some(Icon::Trash),
                 BtnKind::Danger,
                 true,
@@ -762,13 +764,13 @@ fn storage_card(ui: &mut Ui, pal: &Palette, path: &str, confirm_reset: bool, act
         });
         if confirm_reset {
             ui.add_space(4.0);
-            ui.label(theme::semi("Cela restaure les deux réunions d'exemple et les réglages par défaut, en remplaçant les notes locales.", 10.5).color(pal.danger));
+            ui.label(theme::semi("Cela efface les notes locales et restaure les réglages par défaut.", 10.5).color(pal.danger));
         }
     });
 }
 
 fn about_card(ui: &mut Ui, pal: &Palette) {
-    card(ui, pal, Icon::Info, "À propos de ClearVoice Local", "Version 1.0.0 · version indépendante", |ui| {
+    card(ui, pal, Icon::Info, "À propos de AlloPro Écoute", "Version 1.0.0 · réduction de bruit locale", |ui| {
         ui.add(
             egui::Label::new(
                 theme::semi(
@@ -798,7 +800,7 @@ fn about_card(ui: &mut Ui, pal: &Palette) {
         ui.add(
             egui::Label::new(
                 theme::semi(
-                    "Les niveaux audio restent en mémoire. L'API facultative, lorsqu'elle est activée, n'est contactée qu'à une adresse en boucle locale que vous configurez. Cette version n'est affiliée à aucune marque tierce ni approuvée par elle.",
+                    "Les niveaux audio restent en mémoire. L'API facultative, lorsqu'elle est activée, n'est contactée qu'à une adresse en boucle locale que vous configurez.",
                     10.6,
                 )
                 .color(pal.muted),

@@ -6,7 +6,7 @@
 
 use crate::app::ClearVoiceApp;
 use crate::assistant::segmented;
-use crate::noise::{auto_playback_gain, db_to_linear, TakeAnalysis};
+use crate::noise::TakeAnalysis;
 use crate::theme::{self, alpha, Palette};
 use crate::widgets::{self, BtnKind, Icon};
 use eframe::egui::{
@@ -35,10 +35,12 @@ pub struct BenchTake {
     pub in_rms: f32,
     pub out_rms: f32,
     pub noise_level: u8,
+    pub auto_gain: bool,
+    pub gain_db: f32,
 }
 
 impl BenchTake {
-    pub fn from_parts(raw: Vec<f32>, noise_level: u8, analysis: TakeAnalysis) -> Self {
+    pub fn from_parts(raw: Vec<f32>, noise_level: u8, auto_gain: bool, analysis: TakeAnalysis) -> Self {
         Self {
             raw,
             denoised: analysis.denoised,
@@ -49,14 +51,16 @@ impl BenchTake {
             in_rms: analysis.in_rms,
             out_rms: analysis.out_rms,
             noise_level,
+            auto_gain,
+            gain_db: analysis.gain_db,
         }
     }
 
     /// Process a raw take synchronously (used by tests and the screenshot QA hook).
     #[allow(dead_code)]
-    pub fn from_raw(raw: Vec<f32>, sample_rate: u32, noise_level: u8) -> Self {
-        let analysis = crate::noise::analyze_take(&raw, sample_rate, noise_level);
-        Self::from_parts(raw, noise_level, analysis)
+    pub fn from_raw(raw: Vec<f32>, sample_rate: u32, noise_level: u8, auto_gain: bool) -> Self {
+        let analysis = crate::noise::analyze_take(&raw, sample_rate, noise_level, auto_gain);
+        Self::from_parts(raw, noise_level, auto_gain, analysis)
     }
 }
 
@@ -106,29 +110,33 @@ impl ClearVoiceApp {
                 }
                 self.bench_error = None;
                 self.stop_bench_playback();
-                let level = self.settings.noise_level;
-                let (tx, rx) = mpsc::channel::<Result<BenchTake, String>>();
-                let spawned = std::thread::Builder::new()
-                    .name("cv-bench-analyze".into())
-                    .spawn(move || {
-                        let analysis =
-                            crate::noise::analyze_take(&audio.samples, audio.sample_rate, level);
-                        let take = BenchTake::from_parts(audio.samples, level, analysis);
-                        let _ = tx.send(Ok(take));
-                    });
-                match spawned {
-                    Ok(_) => self.bench_pending = Some(rx),
-                    Err(e) => {
-                        let msg = format!("Impossible de lancer le traitement audio : {e}");
-                        self.bench_error = Some(msg.clone());
-                        self.toast(msg);
-                    }
-                }
+                self.analyze_bench(audio.samples, audio.sample_rate);
             }
             Err(e) => {
                 eprintln!("bench recorder finish: {e}");
                 self.bench_error = Some(e.clone());
                 self.toast(format!("Enregistrement impossible : {e}"));
+            }
+        }
+    }
+
+    fn analyze_bench(&mut self, samples: Vec<f32>, sample_rate: u32) {
+        let level = self.settings.noise_level;
+        let auto_gain = self.settings.auto_gain;
+        let (tx, rx) = mpsc::channel::<Result<BenchTake, String>>();
+        let spawned = std::thread::Builder::new()
+            .name("cv-bench-analyze".into())
+            .spawn(move || {
+                let analysis = crate::noise::analyze_take(&samples, sample_rate, level, auto_gain);
+                let take = BenchTake::from_parts(samples, level, auto_gain, analysis);
+                let _ = tx.send(Ok(take));
+            });
+        match spawned {
+            Ok(_) => self.bench_pending = Some(rx),
+            Err(e) => {
+                let msg = format!("Impossible de lancer le traitement audio : {e}");
+                self.bench_error = Some(msg.clone());
+                self.toast(msg);
             }
         }
     }
@@ -167,13 +175,7 @@ impl ClearVoiceApp {
         if self.noise.is_some() {
             self.stop_noise_engine();
         }
-        let gain = boost_gain(&self.bench_boost, &samples);
-        match crate::noise::Playback::start(
-            &samples,
-            sample_rate,
-            &self.settings.device_speaker,
-            gain,
-        ) {
+        match crate::noise::Playback::start(&samples, sample_rate, &self.settings.device_speaker) {
             Ok(pb) => {
                 self.bench_error = None;
                 self.bench_playing = Some((pb, kind));
@@ -239,8 +241,7 @@ impl ClearVoiceApp {
     pub(crate) fn bench_page(&mut self, ui: &mut Ui, pal: &Palette) {
         let mut action = BenchAction::None;
         let mut new_duration: Option<f32> = None;
-        let mut boost_sel = self.bench_boost.clone();
-        let boost_mode = self.bench_boost.clone();
+        let mut gain_sel = if self.settings.auto_gain { "on" } else { "off" }.to_string();
 
         egui::ScrollArea::vertical()
             .id_salt("cv_bench_scroll")
@@ -255,7 +256,7 @@ impl ClearVoiceApp {
                 ui.label(theme::semi("Banc d'essai", 24.0).color(pal.text));
                 ui.label(
                     theme::semi(
-                        "Enregistrez votre voix, boostez-la si besoin, puis écoutez l'original et la sortie débruitée.",
+                        "Enregistrez votre voix, puis écoutez l'original et la sortie traitée par la même chaîne qu'en direct.",
                         12.5,
                     )
                     .color(pal.muted),
@@ -357,7 +358,7 @@ impl ClearVoiceApp {
                         pal,
                         half,
                         Icon::Speaker,
-                        "HAUT-PARLEUR",
+                        "ÉCOUTE LOCALE",
                         &self.settings.device_speaker,
                     );
                 });
@@ -473,34 +474,20 @@ impl ClearVoiceApp {
                         });
                     });
                     ui.add_space(8.0);
-                    // Voice boost for playback: quiet takes are barely audible at raw level.
                     ui.horizontal(|ui| {
                         widgets::icon_tile(ui, Icon::Speaker, 26.0, pal.accent_soft, pal.accent);
                         ui.add_space(2.0);
-                        ui.label(theme::semi("Boost de la voix", 12.0).color(pal.text));
+                        ui.label(theme::semi("Gain automatique", 12.0).color(pal.text));
                         ui.add_space(2.0);
                         ui.allocate_ui_with_layout(
-                            vec2(360.0, 32.0),
+                            vec2(220.0, 32.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                segmented(
-                                    ui,
-                                    pal,
-                                    &["auto", "0", "12", "24"],
-                                    &["Auto", "Normal", "+12 dB", "+24 dB"],
-                                    &mut boost_sel,
-                                    360.0,
-                                );
+                                segmented(ui, pal, &["on", "off"], &["Activé", "Désactivé"], &mut gain_sel, 220.0);
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let hint = match boost_sel.as_str() {
-                                "auto" => "Normalise les prises faibles (jusqu'à +40 dB, limiteur intégré)",
-                                "12" => "Gain fixe +12 dB à la lecture",
-                                "24" => "Gain fixe +24 dB à la lecture",
-                                _ => "Aucun boost : volume brut du micro",
-                            };
-                            ui.label(theme::semi(hint, 10.5).color(pal.muted));
+                            ui.label(theme::semi("Ajuste le niveau pendant la parole, avec limiteur", 10.5).color(pal.muted));
                         });
                     });
                     ui.add_space(6.0);
@@ -652,11 +639,7 @@ impl ClearVoiceApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         theme::semi(
-                                            format!(
-                                                "{:.1} s · {}",
-                                                take.duration_secs,
-                                                gain_label(boost_gain(&boost_mode, &take.raw))
-                                            ),
+                                            format!("{:.1} s", take.duration_secs),
                                             10.5,
                                         )
                                         .color(pal.faint),
@@ -741,11 +724,11 @@ impl ClearVoiceApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         theme::semi(
-                                            format!(
-                                                "{} · {}",
-                                                elide(&self.settings.device_speaker, 22),
-                                                gain_label(boost_gain(&boost_mode, &take.denoised))
-                                            ),
+                                            if take.auto_gain {
+                                                format!("Gain auto {:+.0} dB", take.gain_db)
+                                            } else {
+                                                "Sans gain auto".to_string()
+                                            },
                                             10.5,
                                         )
                                         .color(pal.faint),
@@ -787,17 +770,14 @@ impl ClearVoiceApp {
 
             });
 
-        if boost_sel != self.bench_boost {
-            self.bench_boost = boost_sel;
-            // Apply the new boost live if a take is currently playing.
-            if let (Some(take), Some((pb, kind))) =
-                (self.bench_take.as_ref(), self.bench_playing.as_ref())
-            {
-                let buf = match kind {
-                    BenchPlayKind::Original => &take.raw,
-                    BenchPlayKind::Denoised => &take.denoised,
-                };
-                pb.set_gain(boost_gain(&self.bench_boost, buf));
+        let want_gain = gain_sel == "on";
+        if want_gain != self.settings.auto_gain {
+            self.settings.auto_gain = want_gain;
+            self.persist();
+            if let Some(take) = self.bench_take.as_ref() {
+                let (raw, rate) = (take.raw.clone(), take.sample_rate);
+                self.stop_bench_playback();
+                self.analyze_bench(raw, rate);
             }
         }
         if let Some(d) = new_duration {
@@ -811,26 +791,6 @@ impl ClearVoiceApp {
             BenchAction::Play(kind) => self.play_bench(kind),
             BenchAction::StopPlayback => self.stop_bench_playback(),
         }
-    }
-}
-
-/// Linear playback gain for the selected boost mode ("auto", "0", "12", "24").
-fn boost_gain(mode: &str, samples: &[f32]) -> f32 {
-    match mode {
-        "auto" => auto_playback_gain(samples),
-        "12" => db_to_linear(12.0),
-        "24" => db_to_linear(24.0),
-        _ => 1.0,
-    }
-}
-
-/// Short label for a linear playback gain: "sans boost" or "+18 dB".
-fn gain_label(gain: f32) -> String {
-    let db = 20.0 * gain.max(1.0).log10();
-    if db < 0.5 {
-        "sans boost".to_string()
-    } else {
-        format!("+{:.0} dB", db)
     }
 }
 
@@ -848,7 +808,8 @@ fn device_chip(ui: &mut Ui, pal: &Palette, w: f32, icon: Icon, label: &str, valu
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(theme::semi(label, 9.0).color(pal.muted));
-                    ui.label(theme::semi(elide(value, 36), 11.2).color(pal.text));
+                    let shown = if value.trim().is_empty() { "Aucun périphérique" } else { value };
+                    ui.label(theme::semi(elide(shown, 36), 11.2).color(pal.text));
                 });
             });
         });

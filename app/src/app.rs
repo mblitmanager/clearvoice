@@ -1,11 +1,11 @@
 //! Application state, lifecycle, sidebar shell, local assistant transport, import modal,
 //! toast notifications and the required `--screenshot` capture pipeline.
 
-use crate::audio::AudioMonitor;
+use crate::audio::{self, AudioMonitor, Devices};
 use crate::llm;
 use crate::llm_client;
 use crate::bench_page::{BenchPlayKind, BenchTake};
-use crate::noise::{NoiseEngine, NoiseStats};
+use crate::noise::{NoiseEngine, NoiseStats, Route};
 use crate::model::{self, Meeting, Persisted, Segment, Settings, Summary};
 use crate::theme::{self, alpha, Palette};
 use crate::widgets::{self, BtnKind, Icon};
@@ -23,6 +23,7 @@ pub enum Page {
     Notes,
     Ai,
     Bench,
+    Voice,
     Settings,
 }
 
@@ -32,6 +33,7 @@ impl Page {
             "notes" => Page::Notes,
             "ai" => Page::Ai,
             "bench" => Page::Bench,
+            "voice" => Page::Voice,
             "settings" => Page::Settings,
             _ => Page::Home,
         }
@@ -42,6 +44,7 @@ impl Page {
             Page::Notes => "notes",
             Page::Ai => "ai",
             Page::Bench => "bench",
+            Page::Voice => "voice",
             Page::Settings => "settings",
         }
     }
@@ -83,14 +86,6 @@ pub enum OllamaStatus {
     Unavailable,
 }
 
-pub struct Recording {
-    pub meeting_id: u64,
-    pub script_idx: usize,
-    pub elapsed: f32,
-    pub next_line_at: f32,
-    pub paused: bool,
-}
-
 pub struct ShotState {
     pub path: PathBuf,
     pub frames: u32,
@@ -103,20 +98,14 @@ pub struct AppOptions {
     pub shot: Option<PathBuf>,
     pub page: Option<Page>,
     pub theme_override: Option<String>,
+    pub voice_verify: Option<PathBuf>,
+    pub voice_out: Option<PathBuf>,
+    pub tts_engine: Option<String>,
+    pub tts_text: Option<String>,
+    pub tts_out: Option<PathBuf>,
+    pub tts_voice: Option<String>,
+    pub tts_control: Option<String>,
 }
-
-/// Scripted demo conversation appended line by line while "New recording" is active.
-pub const LIVE_SCRIPT: &[(&str, &str)] = &[
-    ("Alex Chen", "Bonjour à tous, c'est le point produit du lundi. Soyons brefs et concentrons-nous sur le lancement de la bêta."),
-    ("Maya Patel", "L'écran des autorisations reste confus pour les nouveaux utilisateurs. Je livrerai une version simplifiée avec une option « passer » avant jeudi."),
-    ("Sam Rivera", "J'ai besoin de la liste finale des fonctionnalités avant mercredi pour que le marketing termine l'e-mail de lancement et la vidéo de démo."),
-    ("Alex Chen", "D'accord. Gardons le lancement de la bêta le 28 et nous déciderons de l'intégration calendrier la semaine prochaine."),
-    ("Jordan Lee", "Le support est un risque : les articles d'aide sont obsolètes et pourraient générer des tickets supplémentaires pendant la semaine de lancement."),
-    ("Alex Chen", "Bon point, Jordan. Merci de mettre à jour les dix principaux articles d'aide avant mardi prochain."),
-    ("Maya Patel", "Une question : faut-il inviter la liste d'attente à la bêta en même temps ?"),
-    ("Sam Rivera", "Commençons par les deux cents premiers utilisateurs, puis ouvrons le reste après avoir vu le taux de plantage."),
-    ("Alex Chen", "C'est le plan. J'enverrai le résumé après cet appel. Merci à tous."),
-];
 
 pub struct ClearVoiceApp {
     pub settings: Settings,
@@ -129,7 +118,6 @@ pub struct ClearVoiceApp {
     // Notes workspace
     pub selected_meeting: usize,
     pub notes_tab: NotesTab,
-    pub recording: Option<Recording>,
     pub import_open: bool,
     pub import_title: String,
     pub import_text: String,
@@ -144,10 +132,13 @@ pub struct ClearVoiceApp {
     pub pending_tags: Option<PendingTags>,
     pub ai_scroll_to_bottom: bool,
 
-    // Audio metering
+    // Audio devices
     pub audio: AudioMonitor,
+    pub devices: Devices,
     pub mic_devices: Vec<String>,
     pub spk_devices: Vec<String>,
+    /// Detected virtual audio cables that can carry the voice to call apps.
+    pub call_devices: Vec<String>,
 
     // Real-time RNNoise microphone pipeline (started explicitly from the UI)
     pub noise: Option<NoiseEngine>,
@@ -160,8 +151,16 @@ pub struct ClearVoiceApp {
     pub bench_take: Option<BenchTake>,
     pub bench_playing: Option<(crate::noise::Playback, BenchPlayKind)>,
     pub bench_error: Option<String>,
-    /// Boost vocal pour l'écoute du banc d'essai : "auto", "0", "12" ou "24" (dB).
-    pub bench_boost: String,
+
+    // Studio voix : synthèse locale (Hortense, Piper, KittenTTS 2, VoxCPM2)
+    pub studio: crate::voice_fr_page::StudioState,
+
+    // Voix française : transcription Whisper puis lecture Hortense, séparée du débruitage
+    pub voice_session: Option<crate::voice_fr::VoiceSession>,
+    pub voice_playing: Option<crate::noise::Playback>,
+    pub voice_last_text: String,
+    pub voice_status: String,
+    pub voice_error: Option<String>,
 
     // Chrome
     pub toast: Option<(String, Instant)>,
@@ -197,38 +196,6 @@ impl ClearVoiceApp {
         let pal = if dark { Palette::dark() } else { Palette::light() };
 
         let audio = AudioMonitor::start();
-        let (mic_real, spk_real) = audio.device_lists();
-        let mic_devices = if mic_real.is_empty() {
-            vec![
-                settings.device_mic.clone(),
-                "Micro casque USB".into(),
-                "Haut-parleur de conférence".into(),
-            ]
-        } else {
-            mic_real
-        };
-        let spk_devices = if spk_real.is_empty() {
-            vec![
-                settings.device_speaker.clone(),
-                "Écouteurs micro USB".into(),
-                "Haut-parleur de conférence".into(),
-            ]
-        } else {
-            spk_real
-        };
-        // De-duplicate while preserving order.
-        let mut mics: Vec<String> = Vec::new();
-        for d in mic_devices {
-            if !mics.contains(&d) {
-                mics.push(d);
-            }
-        }
-        let mut spks: Vec<String> = Vec::new();
-        for d in spk_devices {
-            if !spks.contains(&d) {
-                spks.push(d);
-            }
-        }
 
         // Sanity check for a selected index in the notes workspace.
         let selected_meeting = 0usize.min(p.meetings.len().saturating_sub(1));
@@ -244,7 +211,6 @@ impl ClearVoiceApp {
             pal,
             selected_meeting,
             notes_tab: NotesTab::Summary,
-            recording: None,
             import_open: false,
             import_title: String::new(),
             import_text: String::new(),
@@ -260,8 +226,10 @@ impl ClearVoiceApp {
             pending_tags: None,
             ai_scroll_to_bottom: false,
             audio,
-            mic_devices: mics,
-            spk_devices: spks,
+            devices: Devices::default(),
+            mic_devices: Vec::new(),
+            spk_devices: Vec::new(),
+            call_devices: Vec::new(),
             noise: None,
             noise_error: None,
             bench_duration: 30.0,
@@ -270,7 +238,12 @@ impl ClearVoiceApp {
             bench_take: None,
             bench_playing: None,
             bench_error: None,
-            bench_boost: "auto".into(),
+            studio: crate::voice_fr_page::StudioState::default(),
+            voice_session: None,
+            voice_playing: None,
+            voice_last_text: String::new(),
+            voice_status: String::new(),
+            voice_error: None,
             toast: None,
             confirm_reset: false,
             anim_t: 0.0,
@@ -298,8 +271,6 @@ impl ClearVoiceApp {
                 "import_filled" => {
                     app.page = Page::Notes;
                     app.import_open = true;
-                    app.import_title = "Revue de conception — intégration mobile".into();
-                    app.import_text = SAMPLE_IMPORT.into();
                 }
                 "import_error" => {
                     app.page = Page::Notes;
@@ -310,9 +281,6 @@ impl ClearVoiceApp {
                 "transcript" => {
                     app.page = Page::Notes;
                     app.notes_tab = NotesTab::Transcript;
-                }
-                "live" => {
-                    app.start_recording();
                 }
                 "fr" => {
                     app.page = Page::Ai;
@@ -330,26 +298,16 @@ impl ClearVoiceApp {
                 }
                 "bench" => {
                     app.page = Page::Bench;
-                    let rate = 48_000u32;
-                    let n = rate as usize * 6;
-                    let mut seed = 0x1234_5678u32;
-                    let mut raw = Vec::with_capacity(n);
-                    for i in 0..n {
-                        let t = i as f32 / rate as f32;
-                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        let noise = ((seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.05;
-                        let syllable = 0.55 + 0.45 * (t * 7.0).sin();
-                        let phrase = if (t % 2.2) < 1.55 {
-                            0.7 + 0.3 * (t * 2.1).sin()
-                        } else {
-                            0.0
-                        };
-                        let voice = (t * std::f32::consts::TAU * 170.0).sin() * 0.16 * syllable * phrase
-                            + (t * std::f32::consts::TAU * 340.0).sin() * 0.07 * syllable * phrase
-                            + (t * std::f32::consts::TAU * 510.0).sin() * 0.03 * syllable * phrase;
-                        raw.push((voice + noise).clamp(-1.0, 1.0));
-                    }
-                    app.bench_take = Some(BenchTake::from_raw(raw, rate, app.settings.noise_level));
+                }
+                "studio-mini" => {
+                    app.page = Page::Voice;
+                    app.studio.engine = crate::tts::TtsEngine::KittenMini;
+                    app.studio.voice = "Camille".into();
+                }
+                "studio-vox" => {
+                    app.page = Page::Voice;
+                    app.studio.engine = crate::tts::TtsEngine::VoxCpm2;
+                    app.studio.voice.clear();
                 }
                 _ => {}
             }
@@ -379,20 +337,67 @@ impl ClearVoiceApp {
         self.noise.as_ref().map(|e| e.is_running()).unwrap_or(false)
     }
 
-    /// Start the real-time RNNoise pipeline on the selected microphone and speaker.
+    /// Virtual cable currently chosen as call output, if any.
+    pub fn call_output(&self) -> Option<&str> {
+        resolve_call_output(&self.settings.call_output, &self.call_devices)
+    }
+
+    /// Where the processed voice goes with the current settings.
+    pub fn audio_route(&self) -> Route {
+        let s = &self.settings;
+        match self.call_output() {
+            Some(cable) => Route {
+                mic: s.device_mic.clone(),
+                output: cable.to_string(),
+                to_calls: true,
+                monitor: (s.monitor_local && !s.device_speaker.is_empty()).then(|| s.device_speaker.clone()),
+            },
+            None => Route {
+                mic: s.device_mic.clone(),
+                output: s.device_speaker.clone(),
+                to_calls: false,
+                monitor: None,
+            },
+        }
+    }
+
+    /// One-line explanation of the current routing.
+    pub fn route_hint(&self) -> String {
+        if !self.devices.ready {
+            return "Recherche des périphériques audio…".into();
+        }
+        if self.call_devices.is_empty() {
+            return if audio::has_steam_streaming(&self.devices.outputs) {
+                "Steam Streaming Microphone est présent, mais ce n'est pas une sortie d'appel utilisable. Un câble audio virtuel tel que VB-CABLE est requis. La voix traitée est seulement écoutée localement.".into()
+            } else {
+                "Aucun câble audio virtuel détecté : la voix traitée est seulement écoutée localement. Un câble tel que VB-CABLE est requis pour l'envoyer vers vos applications d'appel.".into()
+            };
+        }
+        match self.call_output() {
+            Some(cable) => match audio::cable_microphone(cable, &self.devices.inputs) {
+                Some(mic) => format!("Dans votre application d'appel, choisissez « {mic} » comme microphone."),
+                None => "Dans votre application d'appel, choisissez l'entrée de ce câble virtuel comme microphone.".into(),
+            },
+            None => "Sortie vers les appels désactivée : la voix traitée est seulement écoutée localement.".into(),
+        }
+    }
+
+    /// Start the real-time RNNoise pipeline on the current route.
     pub fn start_noise_engine(&mut self) {
+        self.stop_voice_fr();
+        self.stop_studio_playback();
         self.shutdown_noise_engine();
-        match NoiseEngine::start(
-            &self.settings.device_mic,
-            &self.settings.device_speaker,
-            self.settings.noise_level,
-        ) {
+        let route = self.audio_route();
+        let to_calls = route.to_calls;
+        match NoiseEngine::start(route, self.settings.noise_level, !self.settings.mic_nc, self.settings.auto_gain) {
             Ok(engine) => {
-                engine.set_bypass(!self.settings.mic_nc);
-                engine.set_boost_db(self.settings.voice_boost_db as f32);
                 self.noise = Some(engine);
                 self.noise_error = None;
-                self.toast("Réduction du bruit démarrée · micro en direct vers le haut-parleur");
+                self.toast(if to_calls {
+                    "Réduction du bruit démarrée · voix envoyée vers les appels"
+                } else {
+                    "Réduction du bruit démarrée · écoute locale"
+                });
             }
             Err(e) => {
                 eprintln!("noise engine: {e}");
@@ -437,16 +442,36 @@ impl ClearVoiceApp {
         if !engine.is_running() {
             self.noise = None;
             self.noise_error = Some("Flux audio interrompu (périphérique déconnecté ou occupé)".into());
+            self.audio.refresh();
             return;
         }
         engine.set_intensity(self.settings.noise_level);
         engine.set_bypass(!self.settings.mic_nc);
-        engine.set_boost_db(self.settings.voice_boost_db as f32);
-        let devices_changed = engine.mic_name() != self.settings.device_mic
-            || engine.spk_name() != self.settings.device_speaker;
-        if devices_changed {
+        engine.set_auto_gain(self.settings.auto_gain);
+        if *engine.route() != self.audio_route() {
             // Device selection changed while running: reopen streams on the new devices.
             self.start_noise_engine();
+        }
+    }
+
+    fn sync_devices(&mut self) {
+        let found = self.audio.devices();
+        if !found.ready || found == self.devices {
+            return;
+        }
+        let local = |list: &[String]| -> Vec<String> {
+            list.iter().filter(|d| !audio::is_virtual_cable(d)).cloned().collect()
+        };
+        self.mic_devices = local(&found.inputs);
+        self.spk_devices = local(&found.outputs);
+        self.call_devices = audio::virtual_cables(&found.outputs);
+        let mic = audio::resolve_device(&self.settings.device_mic, &self.mic_devices, found.default_input.as_deref());
+        let spk = audio::resolve_device(&self.settings.device_speaker, &self.spk_devices, found.default_output.as_deref());
+        self.devices = found;
+        if mic != self.settings.device_mic || spk != self.settings.device_speaker {
+            self.settings.device_mic = mic;
+            self.settings.device_speaker = spk;
+            self.persist();
         }
     }
 
@@ -606,85 +631,6 @@ impl ClearVoiceApp {
         }
     }
 
-    pub fn start_recording(&mut self) {
-        if self.recording.is_some() {
-            return;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        let title = format!("Nouvelle réunion — {}", model::date_weekday_long(0));
-        let date = format!("{}, {}", model::date_short(0), model::time_now_label());
-        let m = Meeting {
-            id,
-            title,
-            date,
-            duration_secs: 0,
-            source: "Capture en direct · transcription de démo".into(),
-            segments: Vec::new(),
-            summary: None,
-        };
-        self.meetings.insert(0, m);
-        self.scope.push(id);
-        self.selected_meeting = 0;
-        self.notes_tab = NotesTab::Transcript;
-        self.recording = Some(Recording {
-            meeting_id: id,
-            script_idx: 0,
-            elapsed: 0.0,
-            next_line_at: 0.9,
-            paused: false,
-        });
-        self.page = Page::Notes;
-        self.settings.page = "notes".into();
-        self.import_open = false;
-        self.persist();
-    }
-
-    pub fn toggle_pause_recording(&mut self) {
-        if let Some(rec) = self.recording.as_mut() {
-            rec.paused = !rec.paused;
-        }
-    }
-
-    pub fn stop_recording(&mut self, cancel: bool) {
-        let Some(rec) = self.recording.take() else {
-            return;
-        };
-        if cancel {
-            if let Some(idx) = self.meetings.iter().position(|m| m.id == rec.meeting_id) {
-                self.meetings.remove(idx);
-                self.scope.retain(|id| *id != rec.meeting_id);
-                self.selected_meeting = self.selected_meeting.min(self.meetings.len().saturating_sub(1));
-            }
-            self.notes_tab = NotesTab::Summary;
-            self.toast("Enregistrement abandonné");
-            self.persist();
-            return;
-        }
-        let Some(idx) = self.meetings.iter().position(|m| m.id == rec.meeting_id) else {
-            return;
-        };
-        if self.meetings[idx].segments.is_empty() {
-            self.meetings.remove(idx);
-            self.scope.retain(|id| *id != rec.meeting_id);
-            self.selected_meeting = self.selected_meeting.min(self.meetings.len().saturating_sub(1));
-            self.notes_tab = NotesTab::Summary;
-            self.toast("Aucune parole captée — enregistrement abandonné");
-        } else {
-            self.meetings[idx].duration_secs = (rec.elapsed.ceil() as u32).max(1);
-            if self.settings.auto_summarize {
-                self.summarize_idx(idx);
-                self.notes_tab = NotesTab::Summary;
-                self.toast("Enregistrement arrêté · résumé prêt sur cet appareil");
-            } else {
-                self.notes_tab = NotesTab::Transcript;
-                self.toast("Enregistrement sauvegardé · résumé auto désactivé");
-            }
-            self.selected_meeting = idx;
-        }
-        self.persist();
-    }
-
     pub fn draft_followup(&mut self, meeting_idx: usize) {
         let Some(m) = self.meetings.get(meeting_idx) else {
             return;
@@ -703,18 +649,18 @@ impl ClearVoiceApp {
         self.persist();
     }
 
-    pub fn reset_demo_data(&mut self) {
+    pub fn reset_local_data(&mut self) {
         let fresh = model::fresh_state();
         self.next_id = fresh.next_id;
-        self.scope = fresh.meetings.iter().map(|m| m.id).collect();
-        self.meetings = fresh.meetings;
+        self.scope.clear();
+        self.meetings.clear();
+        self.settings = fresh.settings;
         self.selected_meeting = 0;
         self.notes_tab = NotesTab::Summary;
-        self.recording = None;
         self.chat.truncate(1);
         self.pending_chat = None;
         self.import_open = false;
-        self.toast("Notes d'exemple et réglages par défaut restaurés");
+        self.toast("Notes locales effacées et réglages par défaut restaurés");
         self.persist();
     }
 
@@ -724,44 +670,15 @@ impl ClearVoiceApp {
         self.last_tick = now;
         self.anim_t += dt;
 
-        if let Some(mut rec) = self.recording.take() {
-            if !rec.paused {
-                rec.elapsed += dt;
-                while rec.script_idx < LIVE_SCRIPT.len() && rec.elapsed >= rec.next_line_at {
-                    if let Some(m) = self.meetings.iter_mut().find(|m| m.id == rec.meeting_id) {
-                        let (speaker, text) = LIVE_SCRIPT[rec.script_idx];
-                        m.segments.push(Segment {
-                            speaker: speaker.to_string(),
-                            start: rec.elapsed as u32,
-                            text: text.to_string(),
-                        });
-                        m.duration_secs = (rec.elapsed + 0.5) as u32;
-                    }
-                    rec.script_idx += 1;
-                    rec.next_line_at += 2.1;
-                }
-            }
-            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == rec.meeting_id) {
-                m.duration_secs = (rec.elapsed as u32).max(1);
-            }
-            self.recording = Some(rec);
-            ctx.request_repaint_after(Duration::from_millis(40));
-        }
-
+        self.sync_devices();
+        let poll_ms = if self.devices.ready { 3000 } else { 100 };
+        ctx.request_repaint_after(Duration::from_millis(poll_ms));
         self.sync_noise_engine();
         if self.noise.is_some() {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
         self.poll_bench(ctx);
-
-        // Pull freshly enumerated device names once the worker thread has them.
-        let (mics, spks) = self.audio.device_lists();
-        if !mics.is_empty() {
-            self.mic_devices = mics;
-        }
-        if !spks.is_empty() {
-            self.spk_devices = spks;
-        }
+        self.poll_voice_fr(ctx);
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -843,15 +760,8 @@ impl ClearVoiceApp {
         let pal = self.pal;
         let current = self.page;
         let meetings_count = self.meetings.len();
-        let shields = [
-            self.settings.mic_nc,
-            self.settings.speaker_nc,
-            self.settings.echo_cancel,
-            self.settings.voice_cancel,
-        ]
-        .iter()
-        .filter(|x| **x)
-        .count();
+        let live = self.noise_running();
+        let to_calls = self.noise.as_ref().is_some_and(|e| e.route().to_calls);
         let mut go: Option<Page> = None;
 
         egui::SidePanel::left("cv_sidebar")
@@ -873,29 +783,28 @@ impl ClearVoiceApp {
                 let bottom_edge = ui.max_rect().bottom() + 14.0;
                 ui.painter().line_segment(
                     [pos2(right_edge, top_edge), pos2(right_edge, bottom_edge)],
-                    Stroke::new(1.0_f32, pal.border),
+                    Stroke::new(1.0_f32, theme::alpha(pal.sidebar_text, 40)),
                 );
 
                 // Brand block.
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
-                    widgets::paint_logo(ui.painter(), rect, 11.0);
+                    widgets::paint_logo(ui.painter(), rect, 10.0);
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(theme::semi("ClearVoice", 17.0).color(pal.text));
-                            widgets::pill(ui, &pal, "LOCAL", pal.accent_soft, pal.accent);
+                            ui.label(theme::semi("AlloPro · Écoute", 16.0).color(pal.sidebar_text));
                         });
                         ui.label(
-                            theme::semi("Assistant de réunion local", 10.5).color(pal.muted),
+                            theme::semi("Centre de contact 24/24", 10.5).color(pal.sidebar_muted),
                         );
                     });
                 });
 
                 ui.add_space(22.0);
-                section_label(ui, "ESPACE DE TRAVAIL", &pal);
+                ui.label(theme::semi("ESPACE DE TRAVAIL", 10.0).color(pal.sidebar_muted));
                 ui.add_space(4.0);
 
                 if nav_item(ui, &pal, Icon::Home, "Accueil", current == Page::Home, None) {
@@ -917,71 +826,52 @@ impl ClearVoiceApp {
                 if nav_item(ui, &pal, Icon::Wave, "Banc d'essai", current == Page::Bench, None) {
                     go = Some(Page::Bench);
                 }
+                if nav_item(ui, &pal, Icon::Mic, "Studio voix", current == Page::Voice, None) {
+                    go = Some(Page::Voice);
+                }
 
                 ui.add_space(16.0);
-                section_label(ui, "SYSTÈME", &pal);
+                ui.label(theme::semi("SYSTÈME", 10.0).color(pal.sidebar_muted));
                 ui.add_space(4.0);
                 if nav_item(ui, &pal, Icon::Settings, "Réglages", current == Page::Settings, None) {
                     go = Some(Page::Settings);
                 }
 
                 // Footer pinned near the bottom.
-                let footer_space = (ui.available_height() - 132.0).max(10.0);
+                let footer_space = (ui.available_height() - 125.0).max(10.0);
                 ui.add_space(footer_space);
 
                 let w = ui.available_width();
                 Frame::none()
-                    .fill(pal.surface2)
+                    .fill(pal.sidebar_hover)
                     .rounding(Rounding::same(14.0))
-                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin::same(12.0))
                     .show(ui, |ui| {
                         ui.set_width(w - 24.0);
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                            let col = if shields > 0 { pal.success } else { pal.warning };
+                            let col = if live { pal.success } else { pal.sidebar_muted };
                             ui.painter().circle_filled(r.center(), 4.5, alpha(col, 55));
                             ui.painter().circle_filled(r.center(), 2.8, col);
                             ui.add_space(-2.0);
                             ui.label(
-                                theme::semi(
-                                    if shields > 0 { "Protection active" } else { "Protection en pause" },
-                                    12.0,
-                                )
-                                .color(pal.text),
+                                theme::semi(if live { "Moteur audio actif" } else { "Moteur audio à l'arrêt" }, 12.0)
+                                    .color(pal.sidebar_text),
                             );
                         });
                         ui.add_space(2.0);
-                        ui.label(
-                            theme::semi(
-                                format!("{} boucliers sur 4 actifs · l'audio reste local", shields),
-                                10.5,
-                            )
-                            .color(pal.muted),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let labels = ["Micro", "Haut-parleur", "Écho", "Voix"];
-                            let states = [
-                                self.settings.mic_nc,
-                                self.settings.speaker_nc,
-                                self.settings.echo_cancel,
-                                self.settings.voice_cancel,
-                            ];
-                            for i in 0..4 {
-                                let (r, _) = ui.allocate_exact_size(vec2(18.0, 4.0), Sense::hover());
-                                let col = if states[i] { pal.accent } else { pal.track };
-                                ui.painter().rect_filled(r, Rounding::same(2.0), col);
-                                let _ = labels[i];
-                            }
-                        });
+                        let detail = match (live, to_calls) {
+                            (true, true) => "Voix envoyée vers les appels",
+                            (true, false) => "Écoute locale en cours",
+                            _ => "Démarrez-le depuis l'Accueil",
+                        };
+                        ui.label(theme::semi(detail, 10.5).color(pal.sidebar_muted));
                     });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(theme::mono("v1.0.0", 10.0).color(pal.faint));
+                    ui.label(theme::mono("v1.0.0", 10.0).color(pal.sidebar_muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::semi("Privé par conception", 10.0).color(pal.faint));
+                        ui.label(theme::semi("Privé par conception", 10.0).color(pal.sidebar_muted));
                     });
                 });
             });
@@ -1010,7 +900,6 @@ impl ClearVoiceApp {
 
         let mut close = false;
         let mut do_import = false;
-        let mut load_sample = false;
 
         egui::Window::new("cv_import_window")
             .title_bar(false)
@@ -1052,23 +941,16 @@ impl ClearVoiceApp {
                     ui,
                     &pal,
                     &mut self.import_title,
-                    "ex. Revue de conception — intégration mobile",
+                    "Titre facultatif",
                 );
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    field_label(ui, "TRANSCRIPTION", &pal);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::button_ex(ui, &pal, "Utiliser un exemple", None, BtnKind::Ghost, true, 26.0, 11.5).clicked() {
-                            load_sample = true;
-                        }
-                    });
-                });
+                field_label(ui, "TRANSCRIPTION", &pal);
                 ui.add_space(4.0);
                 text_area(
                     ui,
                     &pal,
                     &mut self.import_text,
-                    "Maya : Nous avons convenu de livrer vendredi.\nSam : J'enverrai la liste finale des fonctionnalités avant mercredi.\nAlex : Un risque : les articles d'aide sont obsolètes.",
+                    "Collez la transcription, une ligne par prise de parole.",
                     9,
                 );
                 ui.add_space(4.0);
@@ -1088,7 +970,8 @@ impl ClearVoiceApp {
                 ui.horizontal(|ui| {
                     ui.label(theme::semi("Traité sur cet appareil · jamais envoyé", 11.0).color(pal.faint));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::button(ui, &pal, "Importer et résumer", Some(Icon::Spark), BtnKind::Primary, true).clicked() {
+                        let label = if self.settings.auto_summarize { "Importer et résumer" } else { "Importer" };
+                        if widgets::button(ui, &pal, label, Some(Icon::Spark), BtnKind::Primary, true).clicked() {
                             do_import = true;
                         }
                         if widgets::button(ui, &pal, "Annuler", None, BtnKind::Secondary, true).clicked() {
@@ -1098,11 +981,6 @@ impl ClearVoiceApp {
                 });
             });
 
-        if load_sample {
-            self.import_title = "Revue de conception — intégration mobile".into();
-            self.import_text = SAMPLE_IMPORT.to_string();
-            self.import_error = None;
-        }
         if do_import {
             self.finish_import();
         }
@@ -1120,7 +998,7 @@ impl ClearVoiceApp {
             }
         }
         if segments.is_empty() {
-            self.import_error = Some("Ajoutez au moins une ligne du type « Maya : Nous avons convenu de livrer vendredi. »".into());
+            self.import_error = Some("Ajoutez au moins une ligne au format Locuteur : texte.".into());
             return;
         }
         let id = self.next_id;
@@ -1154,17 +1032,24 @@ impl ClearVoiceApp {
             correct_summary_accents(&mut summary);
         }
         meeting.summary = Some(summary);
+        if !self.settings.auto_summarize {
+            meeting.summary = None;
+        }
         self.meetings.insert(0, meeting);
         self.scope.push(id);
         self.selected_meeting = 0;
-        self.notes_tab = NotesTab::Summary;
+        self.notes_tab = if self.settings.auto_summarize { NotesTab::Summary } else { NotesTab::Transcript };
         self.import_open = false;
         self.import_title.clear();
         self.import_text.clear();
         self.import_error = None;
         self.page = Page::Notes;
         self.settings.page = "notes".into();
-        self.toast("Transcription importée et résumée localement");
+        self.toast(if self.settings.auto_summarize {
+            "Transcription importée et résumée localement"
+        } else {
+            "Transcription importée · résumé auto désactivé"
+        });
         self.persist();
     }
 
@@ -1182,7 +1067,7 @@ impl ClearVoiceApp {
             .anchor(Align2::RIGHT_BOTTOM, [-24.0, -20.0])
             .show(ctx, |ui| {
                 Frame::none()
-                    .fill(if self.dark { pal.surface2 } else { Color32::from_rgb(0x1C, 0x1F, 0x20) })
+                    .fill(if self.dark { pal.surface2 } else { pal.text })
                     .rounding(Rounding::same(12.0))
                     .stroke(Stroke::new(1.0_f32, if self.dark { pal.border_strong } else { Color32::from_rgb(0x2E, 0x31, 0x33) }))
                     .inner_margin(Margin::symmetric(14.0, 10.0))
@@ -1202,7 +1087,7 @@ impl ClearVoiceApp {
         };
         ctx.request_repaint();
         shot.frames += 1;
-        if shot.frames == 100 && !shot.requested {
+        if shot.frames >= 100 && self.devices.ready && !shot.requested {
             shot.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
         }
@@ -1272,31 +1157,31 @@ impl eframe::App for ClearVoiceApp {
                     }),
             )
             .show(ctx, |ui| match self.page {
-                Page::Home => self.home_page(ui, &pal),
+                Page::Home => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("cv_home_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.home_page(ui, &pal));
+                }
                 Page::Notes => self.notes_page(ui, &pal),
                 Page::Ai => self.ai_page(ui, &pal),
                 Page::Bench => self.bench_page(ui, &pal),
+                Page::Voice => self.voice_fr_page(ui, &pal),
                 Page::Settings => self.settings_page(ui, &pal),
             });
 
         self.import_modal(ctx);
         self.toast_layer(ctx);
 
-        // Keep the wave visualiser alive on the dashboard.
-        let any_shield = self.settings.mic_nc
-            || self.settings.speaker_nc
-            || self.settings.echo_cancel
-            || self.settings.voice_cancel;
         if self.shot.is_some() {
             ctx.request_repaint();
-        } else if self.page == Page::Home && any_shield {
-            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         self.handle_screenshot(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.studio.service.shutdown_all();
         self.persist();
     }
 }
@@ -1319,8 +1204,16 @@ pub fn pick_model(want: &str, models: &[String]) -> Option<String> {
     Some(models[0].clone())
 }
 
-fn section_label(ui: &mut Ui, text: &str, pal: &Palette) {
-    ui.label(theme::semi(text, 10.0).color(pal.faint));
+/// Resolve the saved call output choice against the detected virtual cables.
+pub fn resolve_call_output<'a>(choice: &str, cables: &'a [String]) -> Option<&'a str> {
+    if choice == model::NO_CALL_OUTPUT {
+        return None;
+    }
+    cables
+        .iter()
+        .find(|c| c.as_str() == choice)
+        .or_else(|| cables.first())
+        .map(String::as_str)
 }
 
 fn field_label(ui: &mut Ui, text: &str, pal: &Palette) {
@@ -1332,14 +1225,11 @@ fn nav_item(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, selected: bool,
     let hovered = resp.hovered();
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, Rounding::same(11.0), pal.accent_soft);
-        // Small accent marker on the left.
-        let marker = egui::Rect::from_center_size(pos2(rect.left() + 5.0, rect.center().y), vec2(3.0, 18.0));
-        painter.rect_filled(marker, Rounding::same(1.5), pal.accent);
+        painter.rect_filled(rect, Rounding::same(11.0), pal.sidebar_selected);
     } else if hovered {
-        painter.rect_filled(rect, Rounding::same(11.0), pal.surface2);
+        painter.rect_filled(rect, Rounding::same(11.0), pal.sidebar_hover);
     }
-    let color = if selected { pal.accent } else if hovered { pal.text } else { pal.muted };
+    let color = if selected || hovered { pal.sidebar_text } else { pal.sidebar_muted };
     let icon_rect = egui::Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), vec2(18.0, 18.0));
     widgets::paint_icon(painter, icon_rect, icon, color);
     painter.text(
@@ -1347,14 +1237,14 @@ fn nav_item(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, selected: bool,
         Align2::LEFT_CENTER,
         label,
         FontId::new(13.5, FontFamily::Name("Semi".into())),
-        if selected { pal.accent } else { pal.text },
+        if selected { pal.sidebar_text } else { pal.sidebar_muted },
     );
     if let Some(b) = badge {
         let is_local = b == "Local";
         let (bg, fg) = if is_local {
-            (if selected { alpha(pal.accent, 26) } else { pal.accent_soft }, pal.accent)
+            (theme::alpha(pal.sidebar_text, 36), pal.sidebar_text)
         } else {
-            (pal.surface2, pal.muted)
+            (theme::alpha(pal.sidebar_text, 28), pal.sidebar_text)
         };
         let font = FontId::new(10.0, FontFamily::Name("Semi".into()));
         let galley = ui.fonts(|f| f.layout_no_wrap(b.to_owned(), font, fg));
@@ -1438,8 +1328,6 @@ pub fn close_icon_button(ui: &mut Ui, pal: &Palette) -> bool {
         resp.clicked()
     }
 }
-
-const SAMPLE_IMPORT: &str = "Maya : Merci d'avoir rejoint le point d'intégration. Nous avons convenu de décaler le lancement à lundi pour importer d'abord les données clients.\nSam : J'enverrai le brouillon de l'e-mail de bienvenue vendredi et je partagerai la liste de contrôle avec l'équipe support.\nMaya : Un point m'inquiète : la vidéo de formation est trop longue, les nouveaux administrateurs risquent de la passer. Il faudrait la découper en trois modules courts.\nAlex : D'accord. Je mets à jour l'article du centre d'aide avant mercredi et je confirme la liste finale des participants demain.\nSam : Planifions aussi deux sessions de questions-réponses en direct la première semaine pour que l'équipe de la côte ouest puisse participer.";
 
 fn parse_mmss(s: &str) -> Option<u32> {
     let t = s.trim().trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')').trim();
@@ -1532,7 +1420,7 @@ pub fn parse_transcript(text: &str) -> Vec<Segment> {
                 let start = explicit_start.unwrap_or(0);
                 last_start = start;
                 out.push(Segment {
-                    speaker: "Speaker 1".into(),
+                    speaker: "Locuteur 1".into(),
                     start,
                     text: line.to_string(),
                 });
@@ -1593,8 +1481,18 @@ mod tests {
 
         let single = parse_transcript("Just a block of text without speaker labels.");
         assert_eq!(single.len(), 1);
-        assert_eq!(single[0].speaker, "Speaker 1");
+        assert_eq!(single[0].speaker, "Locuteur 1");
         assert!(parse_transcript("   \n\n ").is_empty());
+    }
+
+    #[test]
+    fn call_output_follows_detected_cables() {
+        let cables = vec!["A".to_string(), "B".to_string()];
+        assert_eq!(resolve_call_output("", &cables), Some("A"));
+        assert_eq!(resolve_call_output("B", &cables), Some("B"));
+        assert_eq!(resolve_call_output("gone", &cables), Some("A"));
+        assert_eq!(resolve_call_output(model::NO_CALL_OUTPUT, &cables), None);
+        assert_eq!(resolve_call_output("", &[]), None);
     }
 
     #[test]
@@ -1604,6 +1502,33 @@ mod tests {
         assert_eq!(pick_model("qwen2.5:3b", &models).as_deref(), Some("qwen2.5:3b"));
         assert_eq!(pick_model("unknown", &models).as_deref(), Some("qwen2.5:3b"));
         assert_eq!(pick_model("llama3.2", &[]), None);
+    }
+
+    #[test]
+    fn accent_correction_keeps_french_summaries() {
+        let m = Meeting {
+            id: 1,
+            title: "Point équipe".into(),
+            date: "test".into(),
+            duration_secs: 60,
+            source: "Transcription importée".into(),
+            segments: vec![
+                Segment { speaker: "Léa".into(), start: 0, text: "Nous avons convenu de livrer vendredi.".into() },
+                Segment { speaker: "Noah".into(), start: 12, text: "J'enverrai la liste finale avant mercredi.".into() },
+                Segment { speaker: "Léa".into(), start: 24, text: "Un risque : les articles d'aide sont obsolètes.".into() },
+            ],
+            summary: None,
+        };
+        let sum = llm::summarize(&m, "long", true, "test", "now");
+        let mut fixed = sum.clone();
+        correct_summary_accents(&mut fixed);
+        assert_eq!(fixed.overview, sum.overview);
+        assert_eq!(fixed.bullets, sum.bullets);
+        assert_eq!(fixed.decisions, sum.decisions);
+        assert_eq!(fixed.risks, sum.risks);
+        for (a, b) in fixed.action_items.iter().zip(&sum.action_items) {
+            assert_eq!(a.text, b.text);
+        }
     }
 
     #[test]

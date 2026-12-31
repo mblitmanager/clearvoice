@@ -1,7 +1,7 @@
-//! Meeting Notes workspace: recordings list, live demo capture, transcript view and
+//! Meeting Notes workspace: meetings list, transcript view and
 //! on-device summaries (key points, action items with checkboxes, decisions, risks).
 
-use crate::app::{ClearVoiceApp, LIVE_SCRIPT, NotesTab};
+use crate::app::{ClearVoiceApp, NotesTab};
 use crate::model::{self, Meeting, Segment, Summary};
 use crate::theme::{self, alpha, Palette};
 use crate::widgets::{self, BtnKind, Icon};
@@ -15,13 +15,12 @@ struct DetailAction {
     regenerate: bool,
     followup: bool,
     toggle_action: Option<usize>,
-    start_new: bool,
+    open_import: bool,
 }
 
 impl ClearVoiceApp {
     pub(crate) fn notes_page(&mut self, ui: &mut Ui, pal: &Palette) {
         let dark = self.dark;
-        let mut start_rec = false;
         let mut open_import = false;
         let mut select_idx: Option<usize> = None;
 
@@ -32,124 +31,20 @@ impl ClearVoiceApp {
                 ui.label(theme::semi("Notes de réunion", 24.0).color(pal.text));
                 ui.label(
                     theme::semi(
-                        "Enregistrez, transcrivez et résumez vos appels — chaque note reste sur cet appareil.",
+                        "Importez et résumez les transcriptions de vos appels — chaque note reste sur cet appareil.",
                         12.5,
                     )
                     .color(pal.muted),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.recording.is_none() {
-                    if widgets::button(ui, pal, "Nouvel enregistrement", Some(Icon::Record), BtnKind::Primary, true).clicked() {
-                        start_rec = true;
-                    }
-                    if widgets::button(
-                        ui,
-                        pal,
-                        "Importer une transcription",
-                        Some(Icon::Import),
-                        BtnKind::Secondary,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        open_import = true;
-                    }
-                } else {
-                    widgets::dot_pill(ui, pal, "Enregistrement sur cet appareil", pal.danger_soft, pal.danger, pal.danger);
+                if widgets::button(ui, pal, "Importer une transcription", Some(Icon::Import), BtnKind::Primary, true).clicked() {
+                    open_import = true;
                 }
             });
         });
 
         ui.add_space(10.0);
-
-        // ---------- Live recording bar ----------
-        if let Some(rec) = &self.recording {
-            let paused = rec.paused;
-            let elapsed = rec.elapsed;
-            let meet_title = self
-                .meetings
-                .iter()
-                .find(|m| m.id == rec.meeting_id)
-                .map(|m| m.title.clone())
-                .unwrap_or_else(|| "Nouvel enregistrement".into());
-            let mut do_pause = false;
-            let mut do_stop = false;
-            let mut do_cancel = false;
-            Frame::none()
-                .fill(pal.surface)
-                .rounding(Rounding::same(14.0))
-                .stroke(Stroke::new(1.0_f32, alpha(pal.danger, 90)))
-                .inner_margin(Margin::symmetric(14.0, 9.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width() - 2.0);
-                    ui.horizontal(|ui| {
-                        let pulse = 0.5 + 0.5 * (self.anim_t * 5.0).sin();
-                        let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 6.0, alpha(pal.danger, (45.0 + 70.0 * pulse) as u8));
-                        ui.painter().circle_filled(r.center(), 4.0, if paused { pal.faint } else { pal.danger });
-                        ui.add_space(-2.0);
-                        ui.label(
-                            theme::mono(model::fmt_clock(elapsed as u32), 14.0)
-                                .color(if paused { pal.muted } else { pal.danger }),
-                        );
-                        ui.label(
-                            theme::semi(
-                                if paused { "En pause" } else { "Enregistrement" },
-                                12.0,
-                            )
-                            .color(pal.text),
-                        );
-                        ui.label(theme::semi(format!("· {}", elide(&meet_title, 34)), 12.0).color(pal.muted));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::button_ex(ui, pal, "Abandonner", Some(Icon::Close), BtnKind::Ghost, true, 32.0, 11.5).clicked() {
-                                do_cancel = true;
-                            }
-                            if widgets::button_ex(
-                                ui,
-                                pal,
-                                "Arrêter et résumer",
-                                Some(Icon::Stop),
-                                BtnKind::Primary,
-                                true,
-                                32.0,
-                                11.5,
-                            )
-                            .clicked()
-                            {
-                                do_stop = true;
-                            }
-                            if widgets::button_ex(
-                                ui,
-                                pal,
-                                if paused { "Reprendre" } else { "Pause" },
-                                Some(if paused { Icon::Play } else { Icon::Pause }),
-                                BtnKind::Secondary,
-                                true,
-                                32.0,
-                                11.5,
-                            )
-                            .clicked()
-                            {
-                                do_pause = true;
-                            }
-                        });
-                    });
-                });
-            ui.add_space(10.0);
-            if do_pause {
-                self.toggle_pause_recording();
-            }
-            if do_stop {
-                self.stop_recording(false);
-            }
-            if do_cancel {
-                self.stop_recording(true);
-            }
-            if do_pause || do_stop || do_cancel {
-                // Recompute layout below with the updated recording state.
-            }
-        }
 
         // ---------- Split layout ----------
         let avail_w = ui.available_width();
@@ -165,7 +60,7 @@ impl ClearVoiceApp {
             // Left: recordings list.
             ui.allocate_ui_with_layout(vec2(list_w, avail_h), Layout::top_down(Align::LEFT), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(theme::semi("ENREGISTREMENTS", 10.0).color(pal.faint));
+                    ui.label(theme::semi("RÉUNIONS", 10.0).color(pal.faint));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             theme::semi(format!("{} enregistrées", self.meetings.len()), 10.5).color(pal.muted),
@@ -192,7 +87,7 @@ impl ClearVoiceApp {
                                     ui.add(
                                         egui::Label::new(
                                             theme::semi(
-                                                "Lancez un nouvel enregistrement ou importez une transcription pour créer votre première note.",
+                                                "Importez une transcription pour créer votre première note.",
                                                 11.5,
                                             )
                                             .color(pal.muted),
@@ -202,24 +97,14 @@ impl ClearVoiceApp {
                                 });
                         }
                         for i in 0..self.meetings.len() {
-                            let is_rec = self
-                                .recording
-                                .as_ref()
-                                .map(|r| r.meeting_id == self.meetings[i].id)
-                                .unwrap_or(false);
                             let resp = meeting_card(
                                 ui,
                                 pal,
                                 &self.meetings[i],
                                 i == self.selected_meeting,
-                                is_rec,
                                 list_w - 8.0,
-                                self.anim_t,
                             );
-                            if resp.clicked() && self.recording.is_none() {
-                                select_idx = Some(i);
-                            }
-                            if resp.clicked() && self.recording.is_some() {
+                            if resp.clicked() {
                                 select_idx = Some(i);
                             }
                             ui.add_space(8.0);
@@ -247,7 +132,7 @@ impl ClearVoiceApp {
                                 ui.add(
                                     egui::Label::new(
                                         theme::semi(
-                                            "Enregistrez une réunion pour voir la transcription en direct et un résumé local, ou importez une transcription existante.",
+                                            "Importez une transcription existante pour la consulter et obtenir un résumé local.",
                                             12.0,
                                         )
                                         .color(pal.muted),
@@ -255,8 +140,8 @@ impl ClearVoiceApp {
                                     .wrap(),
                                 );
                                 ui.add_space(12.0);
-                                if widgets::button(ui, pal, "Nouvel enregistrement", Some(Icon::Record), BtnKind::Primary, true).clicked() {
-                                    detail_action.start_new = true;
+                                if widgets::button(ui, pal, "Importer une transcription", Some(Icon::Import), BtnKind::Primary, true).clicked() {
+                                    detail_action.open_import = true;
                                 }
                             });
                         });
@@ -270,15 +155,9 @@ impl ClearVoiceApp {
             self.selected_meeting = i;
             self.persist();
         }
-        if open_import {
+        if open_import || detail_action.open_import {
             self.import_open = true;
             self.import_error = None;
-        }
-        if start_rec {
-            self.start_recording();
-        }
-        if detail_action.start_new {
-            self.start_recording();
         }
         if detail_action.regenerate {
             self.summarize_selected();
@@ -319,11 +198,6 @@ impl ClearVoiceApp {
         let segs: Vec<Segment> = meeting.segments.clone();
         let words = meeting.words();
         let speaker_count = meeting.speakers().len();
-        let is_rec = self
-            .recording
-            .as_ref()
-            .map(|r| r.meeting_id == meeting.id)
-            .unwrap_or(false);
         let tab = self.notes_tab;
 
         Frame::none()
@@ -352,7 +226,7 @@ impl ClearVoiceApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_regen = !is_rec && !segs.is_empty();
+                        let can_regen = !segs.is_empty();
                         if widgets::button_ex(
                             ui,
                             pal,
@@ -451,7 +325,6 @@ impl ClearVoiceApp {
                     .id_salt("cv_meeting_detail")
                     .max_height(content_h)
                     .auto_shrink([false, false])
-                    .stick_to_bottom(tab == NotesTab::Transcript && is_rec)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if tab == NotesTab::Summary {
@@ -461,7 +334,6 @@ impl ClearVoiceApp {
                                         ui,
                                         pal,
                                         !segs.is_empty(),
-                                        is_rec,
                                         &mut action,
                                     );
                                 }
@@ -481,9 +353,7 @@ impl ClearVoiceApp {
                                 &segs,
                                 words,
                                 speaker_count,
-                                is_rec,
                                 dark,
-                                self.anim_t,
                                 &mut action,
                             );
                         }
@@ -494,7 +364,7 @@ impl ClearVoiceApp {
     }
 }
 
-fn empty_summary_state(ui: &mut Ui, pal: &Palette, has_transcript: bool, is_rec: bool, action: &mut DetailAction) {
+fn empty_summary_state(ui: &mut Ui, pal: &Palette, has_transcript: bool, action: &mut DetailAction) {
     ui.add_space(18.0);
     Frame::none()
         .fill(pal.surface2)
@@ -507,7 +377,7 @@ fn empty_summary_state(ui: &mut Ui, pal: &Palette, has_transcript: bool, is_rec:
                 ui.add_space(10.0);
                 ui.label(
                     theme::semi(
-                        if is_rec { "Le résumé apparaîtra à l'arrêt" } else if has_transcript { "Pas encore de résumé" } else { "Rien à résumer pour l'instant" },
+                        if has_transcript { "Pas encore de résumé" } else { "Rien à résumer pour l'instant" },
                         15.0,
                     )
                     .color(pal.text),
@@ -516,12 +386,10 @@ fn empty_summary_state(ui: &mut Ui, pal: &Palette, has_transcript: bool, is_rec:
                 ui.add(
                     egui::Label::new(
                         theme::semi(
-                            if is_rec {
-                                "Continuez à parler — la transcription de démo est capturée localement. Quand vous appuyez sur Arrêter et résumer, le moteur intégré extrait les points clés, actions, décisions et risques."
-                            } else if has_transcript {
+                            if has_transcript {
                                 "Générez les points clés, actions, décisions et risques avec le moteur intégré sur cet appareil. Cela prend un instant et vos notes ne sont jamais envoyées."
                             } else {
-                                "Lancez un nouvel enregistrement pour capturer une transcription, ou importez-en une depuis un autre appel. Le moteur intégré la résumera ensuite sur cet appareil."
+                                "Importez une transcription depuis un appel. Le moteur intégré la résumera ensuite sur cet appareil."
                             },
                             12.0,
                         )
@@ -530,14 +398,12 @@ fn empty_summary_state(ui: &mut Ui, pal: &Palette, has_transcript: bool, is_rec:
                     .wrap(),
                 );
                 ui.add_space(12.0);
-                if has_transcript && !is_rec {
+                if has_transcript {
                     if widgets::button(ui, pal, "Générer le résumé", Some(Icon::Spark), BtnKind::Primary, true).clicked() {
                         action.regenerate = true;
                     }
-                } else if !is_rec && !has_transcript {
-                    if widgets::button(ui, pal, "Nouvel enregistrement", Some(Icon::Record), BtnKind::Primary, true).clicked() {
-                        action.start_new = true;
-                    }
+                } else if widgets::button(ui, pal, "Importer une transcription", Some(Icon::Import), BtnKind::Primary, true).clicked() {
+                    action.open_import = true;
                 }
             });
         });
@@ -731,16 +597,13 @@ fn bullet_row(ui: &mut Ui, pal: &Palette, dot: Color32, text: &str, font_size: f
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn transcript_tab(
     ui: &mut Ui,
     pal: &Palette,
     segs: &[Segment],
     words: usize,
     speaker_count: usize,
-    is_rec: bool,
     dark: bool,
-    anim_t: f32,
     action: &mut DetailAction,
 ) {
     if segs.is_empty() {
@@ -754,33 +617,21 @@ fn transcript_tab(
                 ui.vertical_centered(|ui| {
                     widgets::icon_tile(ui, Icon::Mic, 46.0, pal.accent_soft, pal.accent);
                     ui.add_space(10.0);
-                    ui.label(
-                        theme::semi(
-                            if is_rec { "Écoute en cours…" } else { "Aucune transcription pour l'instant" },
-                            15.0,
-                        )
-                        .color(pal.text),
-                    );
+                    ui.label(theme::semi("Aucune transcription pour l'instant", 15.0).color(pal.text));
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             theme::semi(
-                                if is_rec {
-                                    "Parlez naturellement — la capture de démo ajoute une ligne toutes les deux secondes environ. Appuyez sur Arrêter et résumer à la fin de la réunion."
-                                } else {
-                                    "Lancez un nouvel enregistrement pour capturer une conversation, ou importez une transcription depuis l'en-tête de Notes de réunion."
-                                },
+                                "Importez une transcription pour consulter la conversation ici.",
                                 12.0,
                             )
                             .color(pal.muted),
                         )
                         .wrap(),
                     );
-                    if !is_rec {
-                        ui.add_space(12.0);
-                        if widgets::button(ui, pal, "Nouvel enregistrement", Some(Icon::Record), BtnKind::Primary, true).clicked() {
-                            action.start_new = true;
-                        }
+                    ui.add_space(12.0);
+                    if widgets::button(ui, pal, "Importer une transcription", Some(Icon::Import), BtnKind::Primary, true).clicked() {
+                        action.open_import = true;
                     }
                 });
             });
@@ -821,12 +672,6 @@ fn transcript_tab(
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
                     ui.label(theme::semi(seg.speaker.clone(), 12.0).color(pal.text));
-                    if is_last && is_rec {
-                        let pulse = 0.55 + 0.45 * (anim_t * 4.5).sin().abs();
-                        let (dr, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.0, alpha(pal.danger, (170.0 * pulse + 60.0) as u8));
-                        ui.label(theme::semi("transcription…", 10.2).color(pal.danger));
-                    }
                 });
                 ui.add(
                     egui::Label::new(theme::semi(seg.text.clone(), 12.6).color(pal.text)).wrap(),
@@ -842,17 +687,6 @@ fn transcript_tab(
             ui.add_space(8.0);
         }
     }
-    if is_rec {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            widgets::icon_widget(ui, Icon::Info, 13.0, pal.muted);
-            ui.add_space(-3.0);
-            let left = LIVE_SCRIPT.len().saturating_sub(1);
-            ui.label(
-                theme::semi(format!("Capture de démo locale · jusqu'à {} lignes · stockée uniquement sur ce PC", left), 10.5).color(pal.muted),
-            );
-        });
-    }
 }
 
 fn meeting_card(
@@ -860,9 +694,7 @@ fn meeting_card(
     pal: &Palette,
     m: &Meeting,
     selected: bool,
-    is_recording: bool,
     w: f32,
-    anim_t: f32,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 92.0), Sense::click());
     let hovered = resp.hovered();
@@ -903,20 +735,6 @@ fn meeting_card(
         FontId::new(10.3, FontFamily::Name("Semi".into())),
         pal.muted,
     );
-
-    if is_recording {
-        let pulse = 0.5 + 0.5 * (anim_t * 5.0).sin();
-        let dot_pos = pos2(rect.right() - 42.0, rect.top() + 21.0);
-        ui.painter().circle_filled(dot_pos, 4.5, alpha(pal.danger, 50));
-        ui.painter().circle_filled(dot_pos, 3.0, alpha(pal.danger, (150.0 + 100.0 * pulse) as u8));
-        ui.painter().text(
-            pos2(rect.right() - 14.0, rect.top() + 21.0),
-            Align2::RIGHT_CENTER,
-            "REC",
-            FontId::new(9.5, FontFamily::Name("Semi".into())),
-            pal.danger,
-        );
-    }
 
     // Bottom chips.
     let chip_y = rect.bottom() - 18.5;

@@ -18,6 +18,13 @@ const STOPWORDS: &[&str] = &[
     "on", "in", "at", "to", "of", "by", "or", "as", "an", "if", "we", "i", "me", "my", "he",
     "she", "his", "her", "us", "no", "so", "do", "up", "am", "were", "been", "being", "this",
     "these", "those", "its", "it", "a", "s", "t", "d", "ll", "re", "ve", "m",
+    "le", "la", "de", "un", "je", "tu", "il", "elle", "ne", "se", "y", "à", "été", "être",
+    "avoir", "ai", "as", "avons", "suis", "sommes", "êtes", "était", "sera", "seront", "par",
+    "plus", "très", "tout", "tous", "toute", "toutes", "aussi", "bien", "donc", "car", "si",
+    "ou", "où", "alors", "cela", "ça", "ceci", "celui", "celle", "ceux", "notre", "nos",
+    "votre", "vos", "même", "encore", "déjà", "ici", "là", "comme", "entre", "sans", "sous",
+    "après", "avant", "depuis", "pendant", "vers", "chez", "merci", "bonjour", "oui", "non",
+    "va", "vais", "allons", "vont", "doit", "faut", "peut-être", "qu'il", "c'est",
 ];
 
 const ACTION_CUES: &[&str] = &[
@@ -26,18 +33,49 @@ const ACTION_CUES: &[&str] = &[
     "by tuesday", "by wednesday", "by thursday", "by friday", "by saturday", "by sunday",
     "by tomorrow", "by next ", "deadline", "i'll ", "we'll ", "you'll ", "can finish",
     "can send", "is going to", "are going to", "agreed. ",
+    "il faut", "il faudra", "il faudrait", "nous devons", "je dois", "tu dois", "vous devez",
+    " doit ", " doivent ", "devons", "merci de ", "merci d'", "veuillez", "peux-tu",
+    "pouvez-vous", "je vais ", "nous allons", "on va ", "va falloir", "je m'en charge",
+    "je m'occupe", "s'occupe de", "je peux terminer", "je peux envoyer", "je peux préparer",
+    "d'ici ", "avant lundi", "avant mardi", "avant mercredi", "avant jeudi", "avant vendredi",
+    "avant samedi", "avant dimanche", "avant demain", "avant la fin", "avant le ",
+    "échéance", "à faire", "action à", "prochaine étape", "prochaines étapes",
+    "enverrai", "enverra ", "enverrons", "enverrez", "partagerai", "partagera ", "partagerons",
+    "ajouterai", "ajoutera ", "ajouterons", "terminerai", "terminera ", "terminerons",
+    "livrerai", "livrera ", "livrerons", "préparerai", "préparera ", "préparerons",
+    "fournirai", "fournira ", "fournirons", "importerai", "importera ", "importerons",
+    "planifierai", "planifiera ", "planifierons", "planifions", "soumettrai", "soumettrons",
+    "mettrai", "mettra ", "mettrons", "ferai", "fera ", "ferons", "transmettrai", "transmettra ",
+    "contacterai", "contactera ", "rappellerai", "rappellera ", "relancerai", "relancera ",
+    "vérifierai", "vérifiera ", "vérifierons", "corrigerai", "corrigera ", "corrigerons",
+    "je mets à jour", "je confirme", "j'envoie", "je partage", "je prépare", "je m'engage",
+];
+
+/// Polite openings that look like requests but are not action items.
+const GREETING_CUES: &[&str] = &[
+    "merci de participer", "merci d'être", "merci de votre", "merci d'avoir",
 ];
 
 const DECISION_CUES: &[&str] = &[
     "decided", "agree", "agreed", "approved", "approve", "we'll go with", "we will go with",
     "let's keep", "conclusion", "final decision", "chose", "have chosen", "sign off",
     "signed off", "ship it", "launch date on",
+    "décidé", "décidons", "décision", "avons convenu", "c'est convenu", "est convenu",
+    "sommes convenus", "c'est d'accord", "nous sommes d'accord", "sommes tous d'accord",
+    "validé", "validons", "approuvé", "approuvons", "retenu", "retenons", "avons choisi",
+    "choisissons", "opté", "optons", "tranché", "c'est acté", "actons", "gardons",
+    "c'est le plan", "on part sur", "nous partons sur",
 ];
 
 const RISK_CUES: &[&str] = &[
     "risk", "concern", "concerned", "blocked", "blocker", "delay", "might ", "may take",
     "issue", "problem", "waiting on", "unclear", "depends", "not sure", "could create",
     "could be", "drop-off", "drop off", "outdated", "too long", "overload", "tight",
+    "risque", "problème", "souci", "inquiét", "inquièt", "préoccup", "bloqué", "bloquant",
+    "blocage", "retard", "en attente", "obsolète", "trop long", "trop court", "trop cher",
+    "surcharg", "dépend de", "pas sûr", "pas certaine", "pas certain", "incertain", "flou",
+    "pourrait ", "pourraient ", "danger", "difficulté", "erreur", "panne", "abandonnent",
+    "point de vigilance", "attention à", "manque de",
 ];
 
 pub fn split_sentences(text: &str) -> Vec<String> {
@@ -69,7 +107,13 @@ pub fn split_sentences(text: &str) -> Vec<String> {
 pub fn tokens(text: &str) -> Vec<String> {
     text.to_lowercase()
         .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-'))
-        .map(|w| w.trim_matches(|c| c == '\'' || c == '-').to_string())
+        .map(|w| {
+            let w = w.trim_matches(|c| c == '\'' || c == '-');
+            match w.split_once('\'') {
+                Some(("l" | "d" | "j" | "c" | "n" | "s" | "m" | "t" | "qu" | "jusqu" | "lorsqu", rest)) => rest.to_string(),
+                _ => w.to_string(),
+            }
+        })
         .filter(|w| w.len() >= 2 && !STOPWORDS.contains(&w.as_str()))
         .collect()
 }
@@ -88,6 +132,7 @@ fn is_question(s: &str) -> bool {
 }
 
 fn lower_has_any(lower: &str, cues: &[&str]) -> bool {
+    let lower = lower.replace('’', "'");
     cues.iter().any(|c| lower.contains(c))
 }
 
@@ -103,6 +148,9 @@ fn flagged(meeting: &Meeting, cues: &[&str], include_speakers: bool, skip_questi
             if !lower_has_any(&lower, cues) {
                 continue;
             }
+            if skip_questions && lower_has_any(&lower, GREETING_CUES) {
+                continue;
+            }
             if tokens(&sentence).len() < 3 {
                 continue;
             }
@@ -112,7 +160,7 @@ fn flagged(meeting: &Meeting, cues: &[&str], include_speakers: bool, skip_questi
                 continue;
             }
             if include_speakers {
-                out.push(format!("{}: {}", seg.speaker, clean));
+                out.push(format!("{} : {}", seg.speaker, clean));
             } else {
                 out.push(clean);
             }
@@ -189,7 +237,7 @@ pub fn summarize(
             let (speaker, sentence) = &sents[i];
             let clean = clean_sentence(sentence);
             if include_speakers {
-                format!("{}: {}", speaker, clean)
+                format!("{} : {}", speaker, clean)
             } else {
                 clean
             }
@@ -197,7 +245,7 @@ pub fn summarize(
         .collect();
 
     let overview = if chosen.is_empty() {
-        format!("No transcript content is available yet for “{}”.", meeting.title)
+        format!("Aucun contenu de transcription n'est encore disponible pour « {} ».", meeting.title)
     } else {
         let parts: Vec<String> = chosen
             .iter()
@@ -516,8 +564,9 @@ pub fn answer(question: &str, ctx: &[&Meeting], length: &str, include_speakers: 
     if wants_duration {
         let mut out = String::new();
         for m in ctx.iter().take(4) {
+            let (w, s) = if french { ("mots", "locuteurs") } else { ("words", "speakers") };
             out.push_str(&format!(
-                "• {} — {} ({} words, {} speakers)\n",
+                "• {} — {} ({} {w}, {} {s})\n",
                 m.title,
                 crate::model::fmt_duration_long(m.duration_secs),
                 m.words(),
@@ -637,7 +686,7 @@ pub fn build_context(ctx: &[&Meeting], max_chars: usize) -> String {
 }
 
 pub fn system_prompt() -> &'static str {
-    "You are the built-in local assistant of ClearVoice Local, an on-device noise cancellation and meeting notes app. \
+    "You are the built-in local assistant of AlloPro Écoute, an on-device noise cancellation and meeting notes app. \
 Answer using only the provided meeting notes when they are relevant. Be concise and practical. \
 Use short bullet points for summaries, action items, decisions and risks. \
 Reply in the same language as the user's question. If the notes do not contain the answer, say so plainly. \
@@ -648,26 +697,51 @@ Never claim to send data anywhere; you are running locally on the user's compute
 mod tests {
     use super::*;
 
+    fn fixture_meeting() -> Meeting {
+        Meeting {
+            id: 1,
+            title: "Point équipe".into(),
+            date: "test".into(),
+            duration_secs: 90,
+            source: "Transcription importée".into(),
+            segments: vec![
+                crate::model::Segment {
+                    speaker: "Léa".into(),
+                    start: 0,
+                    text: "Nous avons convenu de livrer vendredi. Il faut simplifier l'écran des autorisations avant jeudi.".into(),
+                },
+                crate::model::Segment {
+                    speaker: "Noah".into(),
+                    start: 18,
+                    text: "J'enverrai la liste finale avant mercredi. Je mettrai à jour l'article du centre d'aide avant mardi.".into(),
+                },
+                crate::model::Segment {
+                    speaker: "Léa".into(),
+                    start: 36,
+                    text: "Un risque : les articles d'aide sont obsolètes. Nous avons décidé de reporter le calendrier.".into(),
+                },
+            ],
+            summary: None,
+        }
+    }
+
     #[test]
     fn sentences_and_actions() {
-        let mut next = 1;
-        let meetings = crate::model::sample_meetings(&mut next);
-        let m = &meetings[0];
-        let sum = summarize(m, "medium", true, "test", "now");
+        let m = fixture_meeting();
+        let sum = summarize(&m, "medium", true, "test", "now");
         assert!(!sum.bullets.is_empty());
         assert!(!sum.action_items.is_empty());
         assert!(!sum.decisions.is_empty());
-        let a = answer("What are the action items?", &[m], "medium", true);
+        let a = answer("What are the action items?", &[&m], "medium", true);
         assert!(a.contains("Action items"));
-        let fr = answer("Résume la réunion", &[m], "medium", true);
+        let fr = answer("Résume la réunion", &[&m], "medium", true);
         assert!(fr.contains("résumé"));
     }
 
     #[test]
     fn french_questions_answer_in_french() {
-        let mut next = 1;
-        let meetings = crate::model::sample_meetings(&mut next);
-        let refs: Vec<&Meeting> = meetings.iter().collect();
+        let m = fixture_meeting();
+        let refs = [&m];
         let risks = answer("Quels sont les risques ?", &refs, "medium", true);
         assert!(risks.contains("Risques"), "{risks}");
         assert!(risks.contains("moteur intégré"), "{risks}");
@@ -680,14 +754,25 @@ mod tests {
     }
 
     #[test]
+    fn imported_notes_yield_full_summaries() {
+        let m = fixture_meeting();
+        let sum = summarize(&m, "medium", true, "test", "now");
+        assert!(sum.action_items.len() >= 2, "{:?}", sum.action_items);
+        assert!(!sum.decisions.is_empty());
+        assert!(!sum.risks.is_empty());
+        let mut empty = fixture_meeting();
+        empty.segments.clear();
+        let sum = summarize(&empty, "medium", true, "test", "now");
+        assert!(sum.overview.starts_with("Aucun contenu"));
+    }
+
+    #[test]
     fn retrieval_finds_relevant_passage() {
-        let mut next = 1;
-        let meetings = crate::model::sample_meetings(&mut next);
-        let m = &meetings[0];
-        let a = answer("What about the permissions screen?", &[m], "medium", true);
-        assert!(a.contains("permissions screen"), "{a}");
-        assert!(a.contains("From your notes"), "{a}");
-        let miss = answer("What is the weather on Mars?", &[m], "medium", true);
+        let m = fixture_meeting();
+        let a = answer("Et l'écran des autorisations ?", &[&m], "medium", true);
+        assert!(a.contains("écran des autorisations"), "{a}");
+        assert!(a.contains("D'après vos notes"), "{a}");
+        let miss = answer("What is the weather on Mars?", &[&m], "medium", true);
         assert!(miss.contains("couldn't find"), "{miss}");
     }
 }

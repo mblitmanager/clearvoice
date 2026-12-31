@@ -26,7 +26,6 @@ pub enum Icon {
     Trash,
     Folder,
     Doc,
-    Pause,
     Play,
     Record,
     Lock,
@@ -138,10 +137,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         }
         Icon::Record => {
             painter.circle_filled(c, r * 0.46, color);
-        }
-        Icon::Pause => {
-            painter.rect_filled(Rect::from_min_max(p(-0.42, -0.52), p(-0.12, 0.52)), Rounding::same(r * 0.1), color);
-            painter.rect_filled(Rect::from_min_max(p(0.12, -0.52), p(0.42, 0.52)), Rounding::same(r * 0.1), color);
         }
         Icon::Play => {
             painter.add(Shape::convex_polygon(
@@ -642,7 +637,7 @@ pub fn paint_visualizer(
     painter.text(
         pos2(left_top.x + 14.0, left_top.y),
         Align2::LEFT_CENTER,
-        if active { "EN DIRECT · AUDIO LOCAL" } else { "PROTECTION EN PAUSE" },
+        if active { "EN DIRECT · AUDIO LOCAL" } else { "MOTEUR À L'ARRÊT" },
         small.clone(),
         fg,
     );
@@ -664,7 +659,7 @@ pub fn paint_visualizer(
     let status = if active {
         format!("{}% de bruit retiré", noise_removed)
     } else {
-        "Boucliers désactivés".to_string()
+        "À l'arrêt".to_string()
     };
     let status_galley = painter.layout_no_wrap(status, small, fg);
     let sw = status_galley.size().x;
@@ -676,25 +671,15 @@ pub fn paint_visualizer(
     painter.galley(pos2(pill_rect.left() + 8.0, bottom_y - status_galley.size().y * 0.5), status_galley, fg);
 }
 
-/// Small multi-colour logo mark: rounded purple square with a white voice wave.
+/// AlloPro mark: rounded brand-blue square with the white "AP" monogram.
 pub fn paint_logo(painter: &egui::Painter, rect: Rect, radius: f32) {
-    let accent = Color32::from_rgb(0x61, 0x4E, 0xFA);
+    let accent = Color32::from_rgb(0x2D, 0x6C, 0xB0);
     painter.rect_filled(rect, Rounding::same(radius), accent);
-    // Soft sheen kept fully inside the rounded tile so it never spills outside in dark mode.
-    painter.circle_filled(
-        pos2(rect.left() + rect.width() * 0.34, rect.top() + rect.height() * 0.3),
-        rect.width() * 0.3,
-        Color32::from_white_alpha(18),
+    painter.rect_stroke(
+        rect,
+        Rounding::same(radius),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(36)),
     );
-    let hs = [0.22, 0.42, 0.72, 0.5, 0.86, 0.48, 0.26];
-    let w = rect.width();
-    let c = rect.center();
-    for (i, h) in hs.iter().enumerate() {
-        let x = c.x - w * 0.27 + i as f32 * w * 0.09;
-        let hh = w * 0.28 * h;
-        painter.line_segment(
-            [pos2(x, c.y - hh * 0.5), pos2(x, c.y + hh * 0.5)],
-            Stroke::new((w * 0.075).max(2.0), Color32::WHITE),
-        );
-    }
+    let font = FontId::new(rect.height() * 0.42, FontFamily::Name("Bold".into()));
+    painter.text(rect.center(), Align2::CENTER_CENTER, "AP", font, Color32::WHITE);
 }

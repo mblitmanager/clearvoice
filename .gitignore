@@ -5,6 +5,16 @@ target/
 *.pdb
 *.log
 
+# Local voice tools: interpreters, weights, caches and renders stay on the machine
+/app/tools/**/venv/
+/app/tools/**/__pycache__/
+/app/tools/piper/voices/*.onnx
+/app/tools/kitten/hf-cache/
+/app/tools/kitten/out/
+/app/tools/voxcpm/models/
+/app/tools/voxcpm/hf-cache/
+/app/tools/voxcpm/out/
+
 # Craft Anything internal artifacts
 /app/src_backup_broken_20261228/
 /app/memory/

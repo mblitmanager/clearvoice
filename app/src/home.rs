@@ -11,19 +11,7 @@ use eframe::egui::{
 
 impl ClearVoiceApp {
     pub(crate) fn home_page(&mut self, ui: &mut Ui, pal: &Palette) {
-        let any_on = self.settings.mic_nc
-            || self.settings.speaker_nc
-            || self.settings.echo_cancel
-            || self.settings.voice_cancel;
-        let shields = [
-            self.settings.mic_nc,
-            self.settings.speaker_nc,
-            self.settings.echo_cancel,
-            self.settings.voice_cancel,
-        ]
-        .iter()
-        .filter(|x| **x)
-        .count();
+        let any_on = self.settings.mic_nc || self.settings.auto_gain;
         let noise_live = self.noise_running();
         let noise_stats = self.noise_stats();
         let processing = noise_live && self.settings.mic_nc;
@@ -37,7 +25,7 @@ impl ClearVoiceApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::semi("Bon retour, Alex", 24.0).color(pal.text));
+                ui.label(theme::semi("Espace vocal", 24.0).color(pal.text));
                 ui.label(
                     theme::semi(
                         format!("{} · votre espace vocal est privé et prêt", today),
@@ -47,8 +35,6 @@ impl ClearVoiceApp {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::avatar(ui, "AM", pal.accent_soft, pal.accent, 36.0);
-                ui.add_space(4.0);
                 let engine_txt = if self.will_use_ollama() {
                     "API · locale".to_string()
                 } else if self.settings.prefer_ollama {
@@ -79,17 +65,22 @@ impl ClearVoiceApp {
         let gap = 12.0;
         let stat_w = (avail_w - gap * 3.0) / 4.0;
         let removed_label = if processing { format!("{}%", removed) } else { "—".to_string() };
+        let device_count = if self.devices.ready {
+            (self.mic_devices.len() + self.spk_devices.len() + self.call_devices.len()).to_string()
+        } else {
+            "—".to_string()
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             stat_tile(
                 ui,
                 pal,
                 stat_w,
-                Icon::Shield,
+                Icon::Mic,
                 pal.accent_soft,
                 pal.accent,
-                &format!("{} sur 4", shields),
-                "Boucliers actifs",
+                &if noise_live { format!("{:+.0} dB", noise_stats.gain_db) } else { "—".to_string() },
+                "Gain automatique",
             );
             stat_tile(
                 ui,
@@ -115,11 +106,11 @@ impl ClearVoiceApp {
                 ui,
                 pal,
                 stat_w,
-                Icon::Lock,
+                Icon::Speaker,
                 pal.accent_soft,
                 pal.accent,
-                "100%",
-                "Gardé sur cet appareil",
+                &device_count,
+                "Périphériques audio",
             );
         });
 
@@ -183,14 +174,8 @@ impl ClearVoiceApp {
                 let half_w = (ui.available_width() - 10.0) / 2.0;
                 let mut mic_sel = self.settings.device_mic.clone();
                 let mut spk_sel = self.settings.device_speaker.clone();
-                let mut mic_opts = self.mic_devices.clone();
-                if !mic_opts.iter().any(|d| d == &mic_sel) {
-                    mic_opts.insert(0, mic_sel.clone());
-                }
-                let mut spk_opts = self.spk_devices.clone();
-                if !spk_opts.iter().any(|d| d == &spk_sel) {
-                    spk_opts.insert(0, spk_sel.clone());
-                }
+                let mic_opts = self.mic_devices.clone();
+                let spk_opts = self.spk_devices.clone();
                 let mut devices_changed = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -211,7 +196,7 @@ impl ClearVoiceApp {
                         ui,
                         pal,
                         half_w,
-                        "HAUT-PARLEUR",
+                        "ÉCOUTE LOCALE",
                         Icon::Speaker,
                         &mut spk_sel,
                         &spk_opts,
@@ -222,11 +207,15 @@ impl ClearVoiceApp {
                     }
                 });
 
+                ui.add_space(8.0);
+                devices_changed |= self.call_routing_row(ui, pal);
+
                 ui.add_space(10.0);
 
                 // Live visualiser, driven by the real RNNoise engine when running.
+                let dest = if self.noise.as_ref().is_some_and(|e| e.route().to_calls) { "appels" } else { "écoute locale" };
                 let footer = if noise_live && processing {
-                    format!("RNNoise en direct · {}% de bruit retiré · micro → haut-parleur", removed)
+                    format!("RNNoise en direct · {}% de bruit retiré · micro → {}", removed, dest)
                 } else if noise_live {
                     "Moteur en mode contournement · le micro passe sans traitement".to_string()
                 } else if any_on {
@@ -261,8 +250,7 @@ impl ClearVoiceApp {
 
                 ui.add_space(12.0);
 
-                // Shield tiles.
-                let tile_w = (ui.available_width() - 30.0) / 4.0;
+                let tile_w = (ui.available_width() - 10.0) / 2.0;
                 let mut toggled = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -271,8 +259,8 @@ impl ClearVoiceApp {
                         pal,
                         tile_w,
                         Icon::Mic,
-                        "Microphone",
                         "Réduction du bruit",
+                        "RNNoise sur le microphone",
                         &mut self.settings.mic_nc,
                         self.anim_t,
                     );
@@ -280,30 +268,10 @@ impl ClearVoiceApp {
                         ui,
                         pal,
                         tile_w,
-                        Icon::Speaker,
-                        "Haut-parleur",
-                        "Réduction du bruit",
-                        &mut self.settings.speaker_nc,
-                        self.anim_t,
-                    );
-                    toggled |= shield_tile(
-                        ui,
-                        pal,
-                        tile_w,
-                        Icon::Refresh,
-                        "Écho",
-                        "Suppression du larsen",
-                        &mut self.settings.echo_cancel,
-                        self.anim_t,
-                    );
-                    toggled |= shield_tile(
-                        ui,
-                        pal,
-                        tile_w,
                         Icon::Wave,
-                        "Voix",
-                        "Voix d'arrière-plan",
-                        &mut self.settings.voice_cancel,
+                        "Gain automatique",
+                        "Niveau de voix stable, limiteur intégré",
+                        &mut self.settings.auto_gain,
                         self.anim_t,
                     );
                 });
@@ -369,7 +337,7 @@ impl ClearVoiceApp {
                             if self.meetings.is_empty() {
                                 ui.add_space(20.0);
                                 ui.label(
-                                    theme::semi("Aucune réunion pour l'instant. Lancez un enregistrement ou importez une transcription depuis Notes de réunion.", 12.0)
+                                    theme::semi("Aucune réunion pour l'instant. Importez une transcription depuis Notes de réunion.", 12.0)
                                         .color(pal.muted),
                                 );
                             } else {
@@ -482,6 +450,44 @@ impl ClearVoiceApp {
         }
     }
 
+    /// Call output choice and routing explanation. Returns true when changed.
+    fn call_routing_row(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
+        let mut changed = false;
+        if !self.call_devices.is_empty() {
+            let half_w = (ui.available_width() - 10.0) / 2.0;
+            let (mut sel, opts) = call_output_options(&self.settings.call_output, &self.call_devices);
+            let routed = self.call_output().is_some();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if device_selector(ui, pal, half_w, "SORTIE VERS LES APPELS", Icon::Speaker, &mut sel, &opts, "home_call") {
+                    self.settings.call_output = call_output_value(&sel);
+                    changed = true;
+                }
+                if routed {
+                    changed |= shield_tile(
+                        ui,
+                        pal,
+                        half_w,
+                        Icon::Speaker,
+                        "Écoute locale",
+                        "Entendre aussi la voix traitée",
+                        &mut self.settings.monitor_local,
+                        self.anim_t,
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+        let hint = self.route_hint();
+        ui.horizontal(|ui| {
+            let col = if self.devices.ready && self.call_devices.is_empty() { pal.warning_text } else { pal.muted };
+            widgets::icon_widget(ui, Icon::Info, 13.0, col);
+            ui.add_space(-2.0);
+            ui.add(egui::Label::new(theme::semi(hint, 11.0).color(col)).wrap());
+        });
+        changed
+    }
+
     pub(crate) fn ai_status_line(&self) -> (Color32, String) {
         if self.will_use_ollama() {
             if let Some(m) = self.effective_ollama_model() {
@@ -500,6 +506,20 @@ impl ClearVoiceApp {
             OllamaStatus::Unavailable => (self.pal.success, "Moteur intégré prêt · API non détectée".into()),
         }
     }
+}
+
+pub(crate) const NO_CALL_LABEL: &str = "Aucune (écoute locale uniquement)";
+
+/// Selected label and choices for the call output selector.
+pub(crate) fn call_output_options(choice: &str, cables: &[String]) -> (String, Vec<String>) {
+    let sel = crate::app::resolve_call_output(choice, cables).unwrap_or(NO_CALL_LABEL).to_string();
+    let mut opts = cables.to_vec();
+    opts.push(NO_CALL_LABEL.to_string());
+    (sel, opts)
+}
+
+pub(crate) fn call_output_value(label: &str) -> String {
+    if label == NO_CALL_LABEL { model::NO_CALL_OUTPUT.to_string() } else { label.to_string() }
 }
 
 fn stat_tile(
@@ -560,7 +580,7 @@ fn device_selector(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(theme::semi(label, 9.5).color(pal.muted));
-                    let selected = current.clone();
+                    let selected = if current.is_empty() { "Aucun périphérique".to_string() } else { current.clone() };
                     egui::ComboBox::from_id_salt(id_salt)
                         .width((ui.available_width() - 2.0).max(80.0))
                         .selected_text(theme::semi(selected, 12.0).color(pal.text))
@@ -623,7 +643,7 @@ fn shield_tile(
     let icon_fg = theme::mix(pal.muted, Color32::WHITE, t);
     widgets::paint_icon(p, tile.shrink(8.0), icon, icon_fg);
 
-    let text_col = theme::mix(pal.text, pal.accent, t * if pal.text == Color32::from_rgb(0x1C, 0x1F, 0x20) { 0.85 } else { 0.0 });
+    let text_col = theme::mix(pal.text, pal.accent, t * if pal.text == Color32::from_rgb(0x1C, 0x27, 0x33) { 0.85 } else { 0.0 });
     let tx = rect.left() + 48.0;
     p.text(
         pos2(tx, rect.center().y - 8.5),

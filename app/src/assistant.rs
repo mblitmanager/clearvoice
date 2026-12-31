@@ -747,8 +747,6 @@ fn chat_bubble(ui: &mut Ui, pal: &Palette, msg: &ChatMsg, dark: bool, max_bubble
     match msg.role {
         ChatRole::User => {
             ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                widgets::avatar(ui, "AM", pal.accent, Color32::WHITE, 26.0);
-                ui.add_space(2.0);
                 Frame::none()
                     .fill(pal.accent)
                     .rounding(Rounding::same(14.0))

@@ -1,6 +1,6 @@
-//! Visual identity for ClearVoice Local: palette, installed system fonts and egui styling.
-//! Colour tokens follow the purple-first design language read from the original app's CSS
-//! (see MECHANICS.md), adapted here to an independent light-first theme with a dark option.
+//! Visual identity for AlloPro Écoute: palette, Instrument Sans and egui styling.
+//! Colour tokens follow the AlloPro CRM shown by the installed AlloPro Ecoute app
+//! (brand blue `#2d6cb0`, slate `#1c2733`, canvas `#f6f7f9`), with a dark option.
 
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, Rounding, Stroke, TextStyle,
@@ -11,6 +11,10 @@ use std::fs;
 pub struct Palette {
     pub bg: Color32,
     pub sidebar: Color32,
+    pub sidebar_text: Color32,
+    pub sidebar_muted: Color32,
+    pub sidebar_hover: Color32,
+    pub sidebar_selected: Color32,
     pub surface: Color32,
     pub surface2: Color32,
     pub border: Color32,
@@ -45,73 +49,81 @@ pub struct Palette {
 impl Palette {
     pub fn light() -> Self {
         Self {
-            bg: Color32::from_rgb(0xF4, 0xF4, 0xF7),
-            sidebar: Color32::from_rgb(0xFE, 0xFE, 0xFE),
-            surface: Color32::from_rgb(0xFE, 0xFE, 0xFE),
-            surface2: Color32::from_rgb(0xF6, 0xF6, 0xFA),
-            border: Color32::from_rgb(0xE7, 0xE7, 0xEE),
-            border_strong: Color32::from_rgb(0xD6, 0xD7, 0xE2),
-            text: Color32::from_rgb(0x1C, 0x1F, 0x20),
-            muted: Color32::from_rgb(0x6B, 0x71, 0x7B),
-            faint: Color32::from_rgb(0x98, 0x9E, 0xA8),
-            accent: Color32::from_rgb(0x61, 0x4E, 0xFA),
-            accent_hover: Color32::from_rgb(0x55, 0x44, 0xDC),
-            accent_pressed: Color32::from_rgb(0x4A, 0x3B, 0xBE),
-            accent_soft: Color32::from_rgb(0xF3, 0xF0, 0xFF),
-            accent_soft2: Color32::from_rgb(0xE6, 0xE1, 0xFF),
+            bg: Color32::from_rgb(0xF6, 0xF7, 0xF9),
+            sidebar: Color32::from_rgb(0x2D, 0x6C, 0xB0),
+            sidebar_text: Color32::WHITE,
+            sidebar_muted: Color32::from_rgb(0xD6, 0xE6, 0xF6),
+            sidebar_hover: Color32::from_rgb(0x1C, 0x4F, 0x86),
+            sidebar_selected: Color32::from_rgb(0x1C, 0x4F, 0x86),
+            surface: Color32::WHITE,
+            surface2: Color32::from_rgb(0xEE, 0xF0, 0xF3),
+            border: Color32::from_rgb(0xDD, 0xE2, 0xE8),
+            border_strong: Color32::from_rgb(0xB4, 0xBD, 0xC8),
+            text: Color32::from_rgb(0x1C, 0x27, 0x33),
+            muted: Color32::from_rgb(0x56, 0x60, 0x6E),
+            faint: Color32::from_rgb(0x7A, 0x84, 0x91),
+            accent: Color32::from_rgb(0x2D, 0x6C, 0xB0),
+            accent_hover: Color32::from_rgb(0x1C, 0x4F, 0x86),
+            accent_pressed: Color32::from_rgb(0x16, 0x3F, 0x6C),
+            accent_soft: Color32::from_rgb(0xDB, 0xE8, 0xF7),
+            accent_soft2: Color32::from_rgb(0xC5, 0xD9, 0xF0),
             on_accent: Color32::WHITE,
-            success: Color32::from_rgb(0x00, 0x9E, 0x7D),
-            success_soft: Color32::from_rgb(0xE4, 0xF5, 0xF1),
-            danger: Color32::from_rgb(0xEB, 0x3A, 0x41),
-            danger_soft: Color32::from_rgb(0xFD, 0xEC, 0xEC),
-            warning: Color32::from_rgb(0xFC, 0xBF, 0x11),
-            warning_soft: Color32::from_rgb(0xFF, 0xF6, 0xDC),
-            warning_text: Color32::from_rgb(0xA1, 0x6A, 0x00),
-            info: Color32::from_rgb(0x03, 0x8C, 0xE2),
-            info_soft: Color32::from_rgb(0xE6, 0xF4, 0xFD),
-            track: Color32::from_rgb(0xE8, 0xE8, 0xF0),
-            wave_bg: Color32::from_rgb(0x1B, 0x16, 0x3A),
-            wave_bg2: Color32::from_rgb(0x2C, 0x21, 0x6D),
-            wave_mic: Color32::from_rgb(0x9C, 0x8C, 0xFF),
-            wave_spk: Color32::from_rgb(0x4E, 0xD9, 0xBC),
-            wave_line: Color32::from_rgb(0xCD, 0xC6, 0xFF),
-            switch_off: Color32::from_rgb(0xD3, 0xD5, 0xDF),
+            success: Color32::from_rgb(0x14, 0x73, 0x39),
+            success_soft: Color32::from_rgb(0xD6, 0xF0, 0xDF),
+            danger: Color32::from_rgb(0xB4, 0x23, 0x18),
+            danger_soft: Color32::from_rgb(0xFC, 0xDC, 0xD8),
+            warning: Color32::from_rgb(0xF5, 0x84, 0x1F),
+            warning_soft: Color32::from_rgb(0xFD, 0xE9, 0xC8),
+            warning_text: Color32::from_rgb(0xA8, 0x4C, 0x08),
+            info: Color32::from_rgb(0x1D, 0x5E, 0xA8),
+            info_soft: Color32::from_rgb(0xDB, 0xE8, 0xF7),
+            track: Color32::from_rgb(0xE9, 0xEC, 0xF0),
+            wave_bg: Color32::from_rgb(0x10, 0x15, 0x1B),
+            wave_bg2: Color32::from_rgb(0x1C, 0x27, 0x33),
+            wave_mic: Color32::from_rgb(0x6F, 0xA3, 0xD9),
+            wave_spk: Color32::from_rgb(0x5E, 0xC8, 0xF2),
+            wave_line: Color32::from_rgb(0xDB, 0xE8, 0xF7),
+            switch_off: Color32::from_rgb(0xB4, 0xBD, 0xC8),
         }
     }
 
     pub fn dark() -> Self {
         Self {
-            bg: Color32::from_rgb(0x13, 0x14, 0x16),
-            sidebar: Color32::from_rgb(0x11, 0x12, 0x13),
-            surface: Color32::from_rgb(0x1C, 0x1F, 0x20),
-            surface2: Color32::from_rgb(0x24, 0x27, 0x2A),
-            border: Color32::from_rgb(0x2C, 0x30, 0x33),
-            border_strong: Color32::from_rgb(0x3A, 0x3D, 0x3F),
-            text: Color32::from_rgb(0xF1, 0xF2, 0xF4),
-            muted: Color32::from_rgb(0x9E, 0xA5, 0xAC),
-            faint: Color32::from_rgb(0x70, 0x77, 0x7F),
-            accent: Color32::from_rgb(0x70, 0x5E, 0xFF),
-            accent_hover: Color32::from_rgb(0x81, 0x70, 0xFF),
-            accent_pressed: Color32::from_rgb(0x5B, 0x49, 0xE6),
-            accent_soft: Color32::from_rgb(0x27, 0x21, 0x4D),
-            accent_soft2: Color32::from_rgb(0x32, 0x2A, 0x63),
+            bg: Color32::from_rgb(0x14, 0x1B, 0x22),
+            sidebar: Color32::from_rgb(0x1C, 0x27, 0x33),
+            sidebar_text: Color32::from_rgb(0xF6, 0xF7, 0xF9),
+            sidebar_muted: Color32::from_rgb(0xD0, 0xD5, 0xDC),
+            sidebar_hover: Color32::from_rgb(0x30, 0x39, 0x44),
+            sidebar_selected: Color32::from_rgb(0x33, 0x47, 0x5C),
+            surface: Color32::from_rgb(0x1C, 0x27, 0x33),
+            surface2: Color32::from_rgb(0x26, 0x31, 0x3C),
+            border: Color32::from_rgb(0x3A, 0x45, 0x52),
+            border_strong: Color32::from_rgb(0x4F, 0x5B, 0x69),
+            text: Color32::from_rgb(0xF6, 0xF7, 0xF9),
+            muted: Color32::from_rgb(0xD0, 0xD5, 0xDC),
+            faint: Color32::from_rgb(0x9B, 0xA7, 0xB4),
+            accent: Color32::from_rgb(0x2D, 0x6C, 0xB0),
+            accent_hover: Color32::from_rgb(0x3D, 0x7F, 0xC4),
+            accent_pressed: Color32::from_rgb(0x1C, 0x4F, 0x86),
+            accent_soft: Color32::from_rgb(0x33, 0x47, 0x5C),
+            accent_soft2: Color32::from_rgb(0x3D, 0x55, 0x6E),
             on_accent: Color32::WHITE,
-            success: Color32::from_rgb(0x1F, 0xB2, 0x93),
-            success_soft: Color32::from_rgb(0x14, 0x33, 0x2C),
-            danger: Color32::from_rgb(0xF0, 0x56, 0x5C),
-            danger_soft: Color32::from_rgb(0x3A, 0x20, 0x23),
-            warning: Color32::from_rgb(0xFC, 0xBF, 0x11),
-            warning_soft: Color32::from_rgb(0x39, 0x30, 0x18),
-            warning_text: Color32::from_rgb(0xF6, 0xC6, 0x4B),
-            info: Color32::from_rgb(0x38, 0xA7, 0xF0),
-            info_soft: Color32::from_rgb(0x13, 0x2B, 0x3D),
-            track: Color32::from_rgb(0x2D, 0x31, 0x34),
-            wave_bg: Color32::from_rgb(0x15, 0x11, 0x2D),
-            wave_bg2: Color32::from_rgb(0x25, 0x1D, 0x56),
-            wave_mic: Color32::from_rgb(0xA4, 0x95, 0xFF),
-            wave_spk: Color32::from_rgb(0x55, 0xDF, 0xC2),
-            wave_line: Color32::from_rgb(0xD4, 0xCE, 0xFF),
-            switch_off: Color32::from_rgb(0x44, 0x49, 0x4D),
+            success: Color32::from_rgb(0x8F, 0xD6, 0xA8),
+            success_soft: Color32::from_rgb(0x31, 0x48, 0x3B),
+            danger: Color32::from_rgb(0xE0, 0x3E, 0x3E),
+            danger_soft: Color32::from_rgb(0x51, 0x3B, 0x3A),
+            warning: Color32::from_rgb(0xF5, 0x84, 0x1F),
+            warning_soft: Color32::from_rgb(0x51, 0x46, 0x32),
+            warning_text: Color32::from_rgb(0xF5, 0xC4, 0x6B),
+            info: Color32::from_rgb(0x9C, 0xC3, 0xEE),
+            info_soft: Color32::from_rgb(0x33, 0x47, 0x5C),
+            track: Color32::from_rgb(0x30, 0x39, 0x44),
+            wave_bg: Color32::from_rgb(0x10, 0x15, 0x1B),
+            wave_bg2: Color32::from_rgb(0x1C, 0x27, 0x33),
+            wave_mic: Color32::from_rgb(0x6F, 0xA3, 0xD9),
+            wave_spk: Color32::from_rgb(0x5E, 0xC8, 0xF2),
+            wave_line: Color32::from_rgb(0x9C, 0xC3, 0xEE),
+            switch_off: Color32::from_rgb(0x4F, 0x5B, 0x69),
         }
     }
 }
@@ -138,22 +150,25 @@ pub fn mono(text: impl Into<String>, size: f32) -> egui::RichText {
         .size(size)
 }
 
-/// Registers locally installed Windows system fonts (Segoe UI, Segoe UI Semibold/Bold,
-/// Consolas) as the preferred families. Falls back silently to egui's bundled fonts.
+/// Registers the bundled Instrument Sans faces used by the AlloPro CRM, plus Consolas
+/// for monospace. Falls back silently to egui's bundled fonts.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let specs: [(&str, &str); 4] = [
-        ("cv-regular", "C:\\Windows\\Fonts\\segoeui.ttf"),
-        ("cv-semibold", "C:\\Windows\\Fonts\\seguisb.ttf"),
-        ("cv-bold", "C:\\Windows\\Fonts\\segoeuib.ttf"),
-        ("cv-mono", "C:\\Windows\\Fonts\\consola.ttf"),
+    let bundled: [(&str, &[u8]); 3] = [
+        ("cv-regular", include_bytes!("../fonts/InstrumentSans-Regular.ttf")),
+        ("cv-semibold", include_bytes!("../fonts/InstrumentSans-Medium.ttf")),
+        ("cv-bold", include_bytes!("../fonts/InstrumentSans-SemiBold.ttf")),
     ];
     let mut have = [false; 4];
-    for (i, (name, path)) in specs.iter().enumerate() {
-        if let Ok(bytes) = fs::read(path) {
-            fonts.font_data.insert((*name).to_owned(), FontData::from_owned(bytes));
-            have[i] = true;
-        }
+    for (i, (name, bytes)) in bundled.iter().enumerate() {
+        fonts
+            .font_data
+            .insert((*name).to_owned(), FontData::from_owned((*bytes).to_vec()));
+        have[i] = true;
+    }
+    if let Ok(bytes) = fs::read("C:\\Windows\\Fonts\\consola.ttf") {
+        fonts.font_data.insert("cv-mono".to_owned(), FontData::from_owned(bytes));
+        have[3] = true;
     }
 
     let base_prop = fonts

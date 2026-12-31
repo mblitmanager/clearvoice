@@ -1,13 +1,15 @@
 //! Real-time microphone noise reduction.
 //!
-//! A cpal duplex pipeline: the selected microphone is captured, converted to mono,
+//! A cpal pipeline: the selected microphone is captured, converted to mono,
 //! resampled to 48 kHz, processed frame by frame with RNNoise (`nnnoiseless`, pure
-//! Rust), mixed with the dry signal according to the shield intensity and played back
-//! through the selected speaker. Everything runs in memory on this machine; the
-//! engine only starts when the user explicitly starts it.
+//! Rust), mixed with the time-aligned dry signal according to the intensity, levelled
+//! by a VAD-driven automatic gain and a lookahead limiter, then sent to a virtual
+//! audio cable (for call apps) and/or to a local monitoring output. Everything runs
+//! in memory on this machine; the engine only starts when the user explicitly starts it.
 //!
-//! The pure-DSP core (`DenoiseCore`, `LinearResampler`) is independent of cpal so it
-//! can be unit-tested without audio hardware.
+//! The pure-DSP core (`DenoiseCore`, `AutoGain`, `Limiter`, `OutputQueue`,
+//! `LinearResampler`) is independent of cpal so it can be unit-tested without audio
+//! hardware.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -21,10 +23,14 @@ use std::time::{Duration, Instant};
 
 /// Sample rate RNNoise expects.
 const RN_RATE: u32 = 48_000;
-/// RNNoise frame size (10 ms at 48 kHz).
+/// RNNoise frame size (10 ms at 48 kHz). RNNoise output lags its input by one frame.
 const FRAME: usize = DenoiseState::FRAME_SIZE;
-/// Bound the output queue so a stalled speaker never grows memory without limit.
-const MAX_FIFO: usize = RN_RATE as usize * 2;
+/// Audio buffered before an output starts playing.
+const PREFILL_MS: u32 = 30;
+/// Upper bound of the output queue.
+const MAX_QUEUE_MS: u32 = 100;
+/// Time taken by a full-range change of intensity or bypass.
+const MIX_RAMP_MS: f32 = 20.0;
 
 /// Snapshot of the live engine metrics, cheap to read from the UI each frame.
 #[derive(Clone, Debug, Default)]
@@ -38,17 +44,23 @@ pub struct NoiseStats {
     pub noise_removed: u8,
     /// Smoothed voice-activity probability from RNNoise, 0..=1.
     pub vad: f32,
+    /// Gain currently applied by the automatic gain control, in dB.
+    pub gain_db: f32,
+    /// Number of times an output queue ran dry since the engine started.
+    pub underruns: u32,
 }
 
 /// Atomics shared between the audio callbacks and the UI thread.
 struct Shared {
     wet_bits: AtomicU32,
-    boost_bits: AtomicU32,
+    auto_gain: AtomicBool,
     bypass: AtomicBool,
     in_rms_bits: AtomicU32,
     out_rms_bits: AtomicU32,
     removed_bits: AtomicU32,
     vad_bits: AtomicU32,
+    gain_bits: AtomicU32,
+    underruns: AtomicU32,
     alive: AtomicBool,
 }
 
@@ -57,12 +69,14 @@ impl Shared {
         let wet = wet_from_level(noise_level);
         Self {
             wet_bits: AtomicU32::new(wet.to_bits()),
-            boost_bits: AtomicU32::new(1.0f32.to_bits()),
+            auto_gain: AtomicBool::new(false),
             bypass: AtomicBool::new(false),
             in_rms_bits: AtomicU32::new(0),
             out_rms_bits: AtomicU32::new(0),
             removed_bits: AtomicU32::new(0),
             vad_bits: AtomicU32::new(0),
+            gain_bits: AtomicU32::new(0),
+            underruns: AtomicU32::new(0),
             alive: AtomicBool::new(false),
         }
     }
@@ -75,16 +89,6 @@ impl Shared {
         self.wet_bits.store(wet.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    fn boost(&self) -> f32 {
-        f32::from_bits(self.boost_bits.load(Ordering::Relaxed))
-            .clamp(1.0, db_to_linear(BOOST_MAX_DB))
-    }
-
-    fn set_boost(&self, boost: f32) {
-        let clamped = boost.clamp(1.0, db_to_linear(BOOST_MAX_DB));
-        self.boost_bits.store(clamped.to_bits(), Ordering::Relaxed);
-    }
-
     fn snapshot(&self) -> NoiseStats {
         let removed = f32::from_bits(self.removed_bits.load(Ordering::Relaxed)).clamp(0.0, 100.0);
         NoiseStats {
@@ -93,36 +97,23 @@ impl Shared {
             out_rms: f32::from_bits(self.out_rms_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
             noise_removed: removed.round() as u8,
             vad: f32::from_bits(self.vad_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            gain_db: f32::from_bits(self.gain_bits.load(Ordering::Relaxed)),
+            underruns: self.underruns.load(Ordering::Relaxed),
         }
     }
 }
 
-/// Map the 40..=100 shield intensity slider to the wet/dry mix (0.4..=1.0).
+/// Map the 40..=100 intensity slider to the wet/dry mix (0.4..=1.0).
 pub fn wet_from_level(noise_level: u8) -> f32 {
     (noise_level as f32 / 100.0).clamp(0.2, 1.0)
 }
 
-/// Maximum boost offered for the voice (dB).
-pub const BOOST_MAX_DB: f32 = 40.0;
-/// Target RMS (linear, about -20 dBFS) for automatic playback normalization.
-pub const PLAYBACK_TARGET_RMS: f32 = 0.10;
-
-/// Convert a gain in decibels to a linear factor.
-pub fn db_to_linear(db: f32) -> f32 {
-    10f32.powf(db.clamp(0.0, BOOST_MAX_DB) / 20.0)
+fn db_to_linear(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
 }
 
-/// Soft limiter: transparent below 0.8, smoothly saturates above so a boosted
-/// voice never clips harshly.
-pub fn soft_limit(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
-    let ax = x.abs();
-    if ax <= KNEE {
-        x
-    } else {
-        let over = (ax - KNEE) / (1.0 - KNEE);
-        x.signum() * (KNEE + (1.0 - KNEE) * over.tanh())
-    }
+fn linear_to_db(x: f32) -> f32 {
+    20.0 * x.max(1e-9).log10()
 }
 
 /// Root-mean-square level of a buffer (0.0 for empty input).
@@ -135,29 +126,141 @@ pub fn rms(samples: &[f32]) -> f32 {
 }
 
 /// Peak absolute sample of a buffer.
+#[allow(dead_code)]
 pub fn peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0f32, |m, s| m.max(s.abs()))
 }
 
-/// Automatic playback boost: quiet takes are raised to [`PLAYBACK_TARGET_RMS`]
-/// (up to +40 dB) while keeping peaks within twice the full scale so the soft
-/// limiter only rounds off transients. Loud takes are left untouched.
-pub fn auto_playback_gain(samples: &[f32]) -> f32 {
-    let r = rms(samples);
-    if r < 1e-6 {
-        return 1.0;
+// ---------------------------------------------------------------------------
+// Automatic gain
+// ---------------------------------------------------------------------------
+
+/// Speech level the automatic gain aims for (dBFS RMS).
+const AGC_TARGET_DB: f32 = -20.0;
+const AGC_MIN_DB: f32 = -6.0;
+const AGC_MAX_DB: f32 = 24.0;
+/// RNNoise voice probability above which a frame counts as speech.
+const AGC_VAD_ON: f32 = 0.6;
+/// Frames quieter than this are ignored by the speech level estimate.
+const AGC_FLOOR_DB: f32 = -60.0;
+/// Gain change per 10 ms frame.
+const AGC_RISE_DB: f32 = 0.06; // 6 dB/s
+const AGC_FALL_DB: f32 = 0.30; // 30 dB/s
+
+/// VAD-driven automatic gain. The speech level is only measured on voiced frames;
+/// outside speech the gain holds its value so background noise is not pumped up.
+struct AutoGain {
+    speech_db: Option<f32>,
+    gain_db: f32,
+    applied: f32,
+}
+
+impl AutoGain {
+    fn new() -> Self {
+        Self { speech_db: None, gain_db: 0.0, applied: 1.0 }
     }
-    let max_gain = db_to_linear(BOOST_MAX_DB);
-    let mut g = if r < PLAYBACK_TARGET_RMS {
-        (PLAYBACK_TARGET_RMS / r).min(max_gain)
-    } else {
-        1.0
-    };
-    let p = peak(samples);
-    if p > 1e-6 {
-        g = g.min((2.0 / p).max(1.0));
+
+    /// Update the gain from one 10 ms frame and apply it in place with a ramp.
+    fn process(&mut self, frame: &mut [f32], vad: f32, enabled: bool) {
+        let target = if enabled {
+            let level = linear_to_db(rms(frame));
+            if vad >= AGC_VAD_ON && level > AGC_FLOOR_DB {
+                let s = match self.speech_db {
+                    Some(prev) => prev + (level - prev) * 0.04,
+                    None => level,
+                };
+                self.speech_db = Some(s);
+                (AGC_TARGET_DB - s).clamp(AGC_MIN_DB, AGC_MAX_DB)
+            } else {
+                self.gain_db
+            }
+        } else {
+            self.speech_db = None;
+            0.0
+        };
+        let diff = target - self.gain_db;
+        self.gain_db += if !enabled {
+            diff.clamp(-AGC_FALL_DB, AGC_FALL_DB)
+        } else {
+            diff.clamp(-AGC_FALL_DB, AGC_RISE_DB)
+        };
+        let next = db_to_linear(self.gain_db);
+        let start = self.applied;
+        let n = frame.len().max(1) as f32;
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s *= start + (next - start) * ((i + 1) as f32 / n);
+        }
+        self.applied = next;
     }
-    g.max(1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Lookahead limiter
+// ---------------------------------------------------------------------------
+
+/// Output ceiling of the limiter (-1 dBFS).
+const LIMIT_CEILING: f32 = 0.891_250_9;
+const LOOKAHEAD_MS: f32 = 3.0;
+const RELEASE_MS: f32 = 100.0;
+
+/// Brickwall limiter with lookahead. The signal is delayed while the gain is ramped
+/// down ahead of each peak, so peaks are reduced without waveshaping.
+struct Limiter {
+    len: usize,
+    delay: Vec<f32>,
+    pos: usize,
+    env: f32,
+    release: f32,
+    /// Monotonic queue of (index, envelope) for the sliding minimum.
+    mins: VecDeque<(u64, f32)>,
+    avg: Vec<f32>,
+    avg_sum: f64,
+    n: u64,
+}
+
+impl Limiter {
+    fn new(rate: u32) -> Self {
+        let rate = rate.max(8_000) as f32;
+        let len = ((rate * LOOKAHEAD_MS / 1000.0).round() as usize).max(1);
+        Self {
+            len,
+            delay: vec![0.0; len],
+            pos: 0,
+            env: 1.0,
+            release: 1.0 - (-1.0 / (rate * RELEASE_MS / 1000.0)).exp(),
+            mins: VecDeque::with_capacity(len + 2),
+            avg: vec![1.0; len],
+            avg_sum: len as f64,
+            n: 0,
+        }
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
+        let a = x.abs();
+        let req = if a > LIMIT_CEILING { LIMIT_CEILING / a } else { 1.0 };
+        let released = self.env + (1.0 - self.env) * self.release;
+        self.env = req.min(released);
+
+        while self.mins.back().is_some_and(|&(_, v)| v >= self.env) {
+            self.mins.pop_back();
+        }
+        self.mins.push_back((self.n, self.env));
+        while self.mins.front().is_some_and(|&(i, _)| i + (self.len as u64) < self.n) {
+            self.mins.pop_front();
+        }
+        let held = self.mins.front().map_or(1.0, |&(_, v)| v);
+
+        self.avg_sum += held as f64 - self.avg[self.pos] as f64;
+        self.avg[self.pos] = held;
+        let gain = (self.avg_sum / self.len as f64) as f32;
+
+        let delayed = self.delay[self.pos];
+        self.delay[self.pos] = x;
+        self.pos = (self.pos + 1) % self.len;
+        self.n += 1;
+        (delayed * gain.min(1.0)).clamp(-LIMIT_CEILING, LIMIT_CEILING)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,19 +291,26 @@ impl LinearResampler {
     }
 
     fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.process_into(input, &mut out);
+        out
+    }
+
+    /// Append the resampled `input` to `out`.
+    fn process_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
         if input.is_empty() {
-            return Vec::new();
+            return;
         }
         if (self.step - 1.0).abs() < 1e-9 {
-            return input.to_vec();
+            out.extend_from_slice(input);
+            return;
         }
         if !self.primed {
             self.prev = input[0];
             self.primed = true;
         }
         let l = input.len();
-        let capacity = ((l as f64) / self.step).ceil() as usize + 2;
-        let mut out = Vec::with_capacity(capacity);
+        out.reserve(((l as f64) / self.step).ceil() as usize + 2);
         // Virtual buffer: buf[0] = prev, buf[k] = input[k - 1] for k in 1..=l.
         while self.pos < l as f64 - 1e-9 {
             let idx = self.pos.floor() as isize;
@@ -219,7 +329,81 @@ impl LinearResampler {
         }
         self.pos = (self.pos - l as f64).max(0.0);
         self.prev = input[l - 1];
-        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output queue
+// ---------------------------------------------------------------------------
+
+/// One output device fed from the 48 kHz processed signal.
+struct OutputQueue {
+    rate: u32,
+    resamp: LinearResampler,
+    scratch: Vec<f32>,
+    fifo: VecDeque<f32>,
+    prefill: usize,
+    cap: usize,
+    playing: bool,
+    underruns: u32,
+    /// Offline analysis drains everything and never drops samples.
+    offline: bool,
+}
+
+impl OutputQueue {
+    fn new(rate: u32) -> Self {
+        let rate = rate.max(8_000);
+        let prefill = (rate * PREFILL_MS / 1000) as usize;
+        let cap = (rate * MAX_QUEUE_MS / 1000) as usize;
+        Self {
+            rate,
+            resamp: LinearResampler::new(RN_RATE, rate),
+            scratch: Vec::with_capacity(cap),
+            fifo: VecDeque::with_capacity(cap),
+            prefill,
+            cap,
+            playing: false,
+            underruns: 0,
+            offline: false,
+        }
+    }
+
+    fn push_48k(&mut self, samples: &[f32]) {
+        self.scratch.clear();
+        self.resamp.process_into(samples, &mut self.scratch);
+        self.fifo.extend(self.scratch.iter().copied());
+        if !self.offline && self.fifo.len() > self.cap {
+            // Drop the oldest audio and come back to the prefill level.
+            let excess = self.fifo.len() - self.prefill;
+            self.fifo.drain(..excess);
+        }
+    }
+
+    /// Fill a mono buffer. Waits for the prefill level before playing; an underrun
+    /// is counted once, padded with silence, and the queue refills.
+    fn pull(&mut self, out: &mut [f32]) {
+        // Devices with large callbacks need a proportionally larger cushion.
+        let needed = out.len() + (self.rate / 100) as usize;
+        if needed > self.prefill {
+            self.prefill = needed;
+            self.cap = self.cap.max(needed * 2);
+        }
+        if !self.playing {
+            if self.fifo.len() < self.prefill {
+                out.fill(0.0);
+                return;
+            }
+            self.playing = true;
+        }
+        let take = out.len().min(self.fifo.len());
+        for (dst, s) in out.iter_mut().zip(self.fifo.drain(..take)) {
+            *dst = s;
+        }
+        if take < out.len() {
+            out[take..].fill(0.0);
+            self.underruns += 1;
+            self.playing = false;
+        }
     }
 }
 
@@ -230,17 +414,26 @@ impl LinearResampler {
 struct DenoiseCore {
     state: Box<DenoiseState<'static>>,
     in_resamp: LinearResampler,
-    out_resamp: LinearResampler,
     /// 48 kHz mono samples waiting to fill a complete RNNoise frame.
     pending: Vec<f32>,
-    /// Mono samples at the output device rate ready to be played.
-    fifo: VecDeque<f32>,
+    /// Previous input frame, aligned with the delayed RNNoise output.
+    dry_delay: [f32; FRAME],
+    out48: Vec<f32>,
+    output: OutputQueue,
+    monitor: Option<OutputQueue>,
     frames_done: u64,
+    mix: f32,
+    agc: AutoGain,
+    limiter: Limiter,
     // Smoothed metrics.
     in_env: f32,
     out_env: f32,
     vad_env: f32,
     removed_env: f32,
+    // Totals used by offline analysis.
+    total_in: f64,
+    total_mix: f64,
+    vad_sum: f64,
 }
 
 impl DenoiseCore {
@@ -248,33 +441,42 @@ impl DenoiseCore {
         Self {
             state: DenoiseState::new(),
             in_resamp: LinearResampler::new(in_rate, RN_RATE),
-            out_resamp: LinearResampler::new(RN_RATE, out_rate),
-            pending: Vec::with_capacity(FRAME * 2),
-            fifo: VecDeque::with_capacity(RN_RATE as usize / 4),
+            pending: Vec::with_capacity(RN_RATE as usize / 10),
+            dry_delay: [0.0; FRAME],
+            out48: Vec::with_capacity(RN_RATE as usize / 10),
+            output: OutputQueue::new(out_rate),
+            monitor: None,
             frames_done: 0,
+            mix: 0.0,
+            agc: AutoGain::new(),
+            limiter: Limiter::new(RN_RATE),
             in_env: 0.0,
             out_env: 0.0,
             vad_env: 0.0,
             removed_env: 0.0,
+            total_in: 0.0,
+            total_mix: 0.0,
+            vad_sum: 0.0,
         }
     }
 
     /// Feed mono input samples at the input device rate; processed audio is appended
-    /// to the internal output queue.
+    /// to the output queues.
     fn process_input(&mut self, input: &[f32], shared: &Shared) {
         if input.is_empty() {
             return;
         }
-        let up = self.in_resamp.process(input);
-        self.pending.extend_from_slice(&up);
+        self.in_resamp.process_into(input, &mut self.pending);
 
-        let wet = shared.wet();
         let bypass = shared.bypass.load(Ordering::Relaxed);
-        // Output voice boost (linear). Applied after the wet/dry mix and before the
-        // resampler; energy metrics below stay measured on the unboosted signal.
-        let boost = shared.boost();
+        let target_mix = if bypass { 0.0 } else { shared.wet() };
+        let auto_gain = shared.auto_gain.load(Ordering::Relaxed);
+        if self.frames_done == 0 {
+            self.mix = target_mix;
+        }
+        let mix_step = 1000.0 / (MIX_RAMP_MS * RN_RATE as f32);
         let mut idx = 0usize;
-        let mut out48: Vec<f32> = Vec::with_capacity(self.pending.len());
+        self.out48.clear();
 
         while self.pending.len() - idx >= FRAME {
             let chunk = &self.pending[idx..idx + FRAME];
@@ -283,23 +485,34 @@ impl DenoiseCore {
                 xin[i] = (chunk[i] * 32768.0).clamp(-32768.0, 32767.0);
             }
             let mut xout = [0.0f32; FRAME];
-            let vad = self.state.process_frame(&mut xout, &xin);
-            let first = self.frames_done == 0;
+            let vad = self.state.process_frame(&mut xout, &xin).clamp(0.0, 1.0);
 
+            let mut frame = [0.0f32; FRAME];
             let mut e_in = 0f64;
-            let mut e_out = 0f64;
+            let mut e_mix = 0f64;
             for i in 0..FRAME {
-                let dry = chunk[i];
+                self.mix += (target_mix - self.mix).clamp(-mix_step, mix_step);
+                let dry = self.dry_delay[i];
                 let denoised = (xout[i] / 32768.0).clamp(-1.0, 1.0);
-                // The very first RNNoise frame carries fade-in artifacts; pass dry audio.
-                let y = if bypass || first {
-                    dry
-                } else {
-                    dry * (1.0 - wet) + denoised * wet
-                };
-                out48.push(soft_limit(y * boost));
+                let y = dry + (denoised - dry) * self.mix;
+                frame[i] = y;
                 e_in += (dry as f64) * (dry as f64);
-                e_out += (y as f64) * (y as f64);
+                e_mix += (y as f64) * (y as f64);
+            }
+            self.dry_delay.copy_from_slice(chunk);
+
+            self.agc.process(&mut frame, vad, auto_gain);
+            let mut e_out = 0f64;
+            for s in frame {
+                let v = self.limiter.process(s);
+                e_out += (v as f64) * (v as f64);
+                self.out48.push(v);
+            }
+
+            if self.frames_done > 0 {
+                self.total_in += e_in;
+                self.total_mix += e_mix;
+                self.vad_sum += vad as f64;
             }
             self.frames_done += 1;
 
@@ -307,13 +520,11 @@ impl DenoiseCore {
             let out_ms = (e_out / FRAME as f64).sqrt() as f32;
             self.in_env = self.in_env * 0.82 + in_ms * 0.18;
             self.out_env = self.out_env * 0.82 + out_ms * 0.18;
-            self.vad_env = self.vad_env * 0.80 + vad.clamp(0.0, 1.0) * 0.20;
-            let inst_removed = if bypass || first {
+            self.vad_env = self.vad_env * 0.80 + vad * 0.20;
+            let inst_removed = if bypass || e_in <= 1e-9 {
                 0.0
-            } else if e_in > 1e-9 {
-                ((1.0 - e_out / e_in) as f32).clamp(0.0, 1.0)
             } else {
-                0.0
+                ((1.0 - e_mix / e_in) as f32).clamp(0.0, 1.0)
             };
             self.removed_env = self.removed_env * 0.88 + inst_removed * 0.12;
 
@@ -329,33 +540,34 @@ impl DenoiseCore {
             shared
                 .removed_bits
                 .store((self.removed_env * 100.0).clamp(0.0, 100.0).to_bits(), Ordering::Relaxed);
+            shared
+                .gain_bits
+                .store(self.agc.gain_db.to_bits(), Ordering::Relaxed);
 
             idx += FRAME;
         }
         if idx > 0 {
             self.pending.drain(..idx);
         }
-        if !out48.is_empty() {
-            let down = self.out_resamp.process(&out48);
-            for s in down {
-                if self.fifo.len() >= MAX_FIFO {
-                    self.fifo.pop_front();
-                }
-                self.fifo.push_back(s);
+        if !self.out48.is_empty() {
+            self.output.push_48k(&self.out48);
+            if let Some(m) = self.monitor.as_mut() {
+                m.push_48k(&self.out48);
             }
         }
     }
 
-    /// Fill an interleaved output buffer (any channel count) with the processed mono
-    /// signal; underruns are filled with silence.
-    fn pull_output(&mut self, out: &mut [f32], channels: usize) {
-        let ch = channels.max(1);
-        for frame in out.chunks_mut(ch) {
-            let s = self.fifo.pop_front().unwrap_or(0.0);
-            for dst in frame.iter_mut() {
-                *dst = s;
+    fn pull_output(&mut self, out: &mut [f32], monitor: bool, shared: &Shared) {
+        if monitor {
+            match self.monitor.as_mut() {
+                Some(m) => m.pull(out),
+                None => out.fill(0.0),
             }
+        } else {
+            self.output.pull(out);
         }
+        let total = self.output.underruns + self.monitor.as_ref().map_or(0, |m| m.underruns);
+        shared.underruns.store(total, Ordering::Relaxed);
     }
 }
 
@@ -414,42 +626,51 @@ impl FromMono for i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Engine (cpal duplex thread)
+// Engine (cpal thread)
 // ---------------------------------------------------------------------------
+
+/// Devices used by a running engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub mic: String,
+    /// Main destination of the processed audio.
+    pub output: String,
+    /// True when `output` is a virtual cable: never fall back to another device.
+    pub to_calls: bool,
+    /// Optional separate local monitoring output.
+    pub monitor: Option<String>,
+}
 
 /// Handle to a running real-time denoising pipeline.
 pub struct NoiseEngine {
     shared: Arc<Shared>,
     stop: Option<Sender<()>>,
     join: Option<JoinHandle<()>>,
-    mic_name: String,
-    spk_name: String,
+    route: Route,
 }
 
 impl NoiseEngine {
-    /// Start capturing from `mic_name` (falls back to the default input device) and
-    /// playing the denoised signal to `spk_name` (falls back to default output).
-    pub fn start(mic_name: &str, spk_name: &str, noise_level: u8) -> Result<Self, String> {
+    /// Start capturing from `route.mic` and playing the processed signal to the
+    /// route's outputs.
+    pub fn start(route: Route, noise_level: u8, bypass: bool, auto_gain: bool) -> Result<Self, String> {
         let shared = Arc::new(Shared::new(noise_level));
-        let mic = mic_name.to_string();
-        let spk = spk_name.to_string();
+        shared.bypass.store(bypass, Ordering::Relaxed);
+        shared.auto_gain.store(auto_gain, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let shared_thread = shared.clone();
-        let mic_thread = mic.clone();
-        let spk_thread = spk.clone();
+        let route_thread = route.clone();
         let join = std::thread::Builder::new()
             .name("cv-noise-engine".into())
-            .spawn(move || engine_thread(shared_thread, mic_thread, spk_thread, ready_tx, rx))
-            .map_err(|e| format!("Could not start audio thread: {e}"))?;
+            .spawn(move || engine_thread(shared_thread, route_thread, ready_tx, rx))
+            .map_err(|e| format!("Impossible de démarrer le thread audio : {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(4)) {
             Ok(Ok(())) => Ok(Self {
                 shared,
                 stop: Some(tx),
                 join: Some(join),
-                mic_name: mic,
-                spk_name: spk,
+                route,
             }),
             Ok(Err(e)) => {
                 let _ = join.join();
@@ -457,8 +678,7 @@ impl NoiseEngine {
             }
             Err(_) => {
                 let _ = tx.send(());
-                let _ = join.join();
-                Err("Audio engine did not start in time".into())
+                Err("Le moteur audio n'a pas démarré à temps".into())
             }
         }
     }
@@ -472,15 +692,11 @@ impl NoiseEngine {
         self.shared.alive.load(Ordering::Relaxed)
     }
 
-    pub fn mic_name(&self) -> &str {
-        &self.mic_name
+    pub fn route(&self) -> &Route {
+        &self.route
     }
 
-    pub fn spk_name(&self) -> &str {
-        &self.spk_name
-    }
-
-    /// Update the wet/dry mix from the shield intensity slider (40..=100).
+    /// Update the wet/dry mix from the intensity slider (40..=100).
     pub fn set_intensity(&self, noise_level: u8) {
         self.shared.set_wet(wet_from_level(noise_level));
     }
@@ -490,10 +706,9 @@ impl NoiseEngine {
         self.shared.bypass.store(bypass, Ordering::Relaxed);
     }
 
-    /// Boost the voice at the engine output, in dB (0..=40). A soft limiter
-    /// prevents harsh clipping on loud peaks.
-    pub fn set_boost_db(&self, db: f32) {
-        self.shared.set_boost(db_to_linear(db));
+    /// Enable or disable the VAD-driven automatic gain.
+    pub fn set_auto_gain(&self, on: bool) {
+        self.shared.auto_gain.store(on, Ordering::Relaxed);
     }
 
     /// Stop and release the audio streams.
@@ -518,89 +733,107 @@ impl Drop for NoiseEngine {
     }
 }
 
-fn find_named(
-    devices: Option<impl Iterator<Item = cpal::Device>>,
-    name: &str,
-) -> Option<cpal::Device> {
+fn find_named(host: &cpal::Host, input: bool, name: &str) -> Option<cpal::Device> {
     let want = name.trim().to_lowercase();
     if want.is_empty() {
         return None;
     }
-    if let Some(iter) = devices {
-        for d in iter {
-            let dev_name = d.name().unwrap_or_default().trim().to_lowercase();
-            if dev_name.is_empty() {
-                continue;
-            }
-            if dev_name == want || dev_name.contains(&want) || want.contains(&dev_name) {
-                return Some(d);
-            }
+    let mut partial = None;
+    for (dev_name, d) in crate::audio::list_devices(host, input) {
+        let dev_name = dev_name.trim().to_lowercase();
+        if dev_name == want {
+            return Some(d);
+        }
+        if partial.is_none() && (dev_name.contains(&want) || want.contains(&dev_name)) {
+            partial = Some(d);
         }
     }
-    None
+    partial
 }
 
 fn engine_thread(
     shared: Arc<Shared>,
-    mic_name: String,
-    spk_name: String,
+    route: Route,
     ready: mpsc::SyncSender<Result<(), String>>,
     stop_rx: Receiver<()>,
 ) {
-    let result = run_engine(&shared, &mic_name, &spk_name, &ready, &stop_rx);
+    let result = run_engine(&shared, &route, &ready, &stop_rx);
     if let Err(e) = result {
         let _ = ready.send(Err(e));
     }
     shared.alive.store(false, Ordering::Relaxed);
 }
 
+fn open_output(host: &cpal::Host, name: &str, strict: bool) -> Result<cpal::Device, String> {
+    if strict {
+        let found = crate::audio::list_devices(host, false)
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, d)| d);
+        return found.ok_or_else(|| format!("Câble audio virtuel introuvable : {name}"));
+    }
+    find_named(host, false, name)
+        .or_else(|| host.default_output_device())
+        .ok_or_else(|| "Aucun haut-parleur détecté".to_string())
+}
+
 fn run_engine(
     shared: &Arc<Shared>,
-    mic_name: &str,
-    spk_name: &str,
+    route: &Route,
     ready: &mpsc::SyncSender<Result<(), String>>,
     stop_rx: &Receiver<()>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
 
-    let in_dev = {
-        let named = find_named(host.input_devices().ok(), mic_name);
-        named
-            .or_else(|| host.default_input_device())
-            .ok_or_else(|| "No microphone detected".to_string())?
-    };
-    let out_dev = {
-        let named = find_named(host.output_devices().ok(), spk_name);
-        named
-            .or_else(|| host.default_output_device())
-            .ok_or_else(|| "No speaker detected".to_string())?
-    };
+    let in_dev = find_named(&host, true, &route.mic)
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| "Aucun microphone détecté".to_string())?;
+    let out_dev = open_output(&host, &route.output, route.to_calls)?;
 
     let in_cfg = in_dev
         .default_input_config()
-        .map_err(|e| format!("Microphone configuration unavailable: {e}"))?;
+        .map_err(|e| format!("Configuration du microphone indisponible : {e}"))?;
     let out_cfg = out_dev
         .default_output_config()
-        .map_err(|e| format!("Speaker configuration unavailable: {e}"))?;
-    let in_rate = in_cfg.sample_rate().0;
-    let out_rate = out_cfg.sample_rate().0;
-    let core = Arc::new(Mutex::new(DenoiseCore::new(in_rate, out_rate)));
+        .map_err(|e| format!("Configuration de la sortie audio indisponible : {e}"))?;
+    let mut core = DenoiseCore::new(in_cfg.sample_rate().0, out_cfg.sample_rate().0);
+
+    let monitor = match route.monitor.as_deref() {
+        Some(name) => {
+            let dev = open_output(&host, name, false)?;
+            let cfg = dev
+                .default_output_config()
+                .map_err(|e| format!("Configuration de l'écoute locale indisponible : {e}"))?;
+            core.monitor = Some(OutputQueue::new(cfg.sample_rate().0));
+            Some((dev, cfg))
+        }
+        None => None,
+    };
+    let core = Arc::new(Mutex::new(core));
 
     let in_stream = build_input_stream(&in_dev, &in_cfg, core.clone(), shared.clone())?;
-    let out_stream = build_output_stream(&out_dev, &out_cfg, core, shared.clone())?;
+    let out_stream = build_output_stream(&out_dev, &out_cfg, core.clone(), shared.clone(), false)?;
+    let mon_stream = match &monitor {
+        Some((dev, cfg)) => Some(build_output_stream(dev, cfg, core.clone(), shared.clone(), true)?),
+        None => None,
+    };
 
     in_stream
         .play()
-        .map_err(|e| format!("Microphone stream failed: {e}"))?;
+        .map_err(|e| format!("Flux microphone : {e}"))?;
     out_stream
         .play()
-        .map_err(|e| format!("Speaker stream failed: {e}"))?;
+        .map_err(|e| format!("Flux de sortie audio : {e}"))?;
+    if let Some(s) = &mon_stream {
+        s.play().map_err(|e| format!("Flux d'écoute locale : {e}"))?;
+    }
 
     shared.alive.store(true, Ordering::Relaxed);
     let _ = ready.send(Ok(()));
 
-    // Hold both streams alive until the UI asks to stop.
+    // Hold the streams alive until the UI asks to stop.
     let _ = stop_rx.recv();
+    drop(mon_stream);
     drop(out_stream);
     drop(in_stream);
     Ok(())
@@ -623,9 +856,9 @@ fn build_input_stream(
         SampleFormat::I16 => input_stream_for::<i16>(device, &stream_cfg, channels, core, shared, err_fn),
         SampleFormat::U16 => input_stream_for::<u16>(device, &stream_cfg, channels, core, shared, err_fn),
         SampleFormat::I32 => input_stream_for::<i32>(device, &stream_cfg, channels, core, shared, err_fn),
-        other => return Err(format!("Unsupported microphone sample format: {other:?}")),
+        other => return Err(format!("Format d'échantillonnage micro non pris en charge : {other:?}")),
     };
-    res.map_err(|e| format!("Could not open microphone: {e}"))
+    res.map_err(|e| format!("Impossible d'ouvrir le microphone : {e}"))
 }
 
 fn input_stream_for<T>(
@@ -634,18 +867,19 @@ fn input_stream_for<T>(
     channels: usize,
     core: Arc<Mutex<DenoiseCore>>,
     shared: Arc<Shared>,
-    mut err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample + ToMono + Send + 'static,
 {
+    let mut mono: Vec<f32> = Vec::with_capacity(4096);
     device.build_input_stream(
         cfg,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             if data.is_empty() {
                 return;
             }
-            let mut mono: Vec<f32> = Vec::with_capacity(data.len() / channels + 1);
+            mono.clear();
             for frame in data.chunks(channels) {
                 let mut sum = 0.0f32;
                 for s in frame {
@@ -667,6 +901,7 @@ fn build_output_stream(
     cfg: &cpal::SupportedStreamConfig,
     core: Arc<Mutex<DenoiseCore>>,
     shared: Arc<Shared>,
+    monitor: bool,
 ) -> Result<cpal::Stream, String> {
     let stream_cfg: StreamConfig = cfg.config();
     let channels = (cfg.channels() as usize).max(1);
@@ -674,26 +909,34 @@ fn build_output_stream(
     let err_fn = move |_e: cpal::StreamError| {
         err_shared.alive.store(false, Ordering::Relaxed);
     };
+    let sink = Sink { core, shared, monitor };
     let res = match cfg.sample_format() {
-        SampleFormat::F32 => output_stream_for::<f32>(device, &stream_cfg, channels, core, err_fn),
-        SampleFormat::I16 => output_stream_for::<i16>(device, &stream_cfg, channels, core, err_fn),
-        SampleFormat::U16 => output_stream_for::<u16>(device, &stream_cfg, channels, core, err_fn),
-        SampleFormat::I32 => output_stream_for::<i32>(device, &stream_cfg, channels, core, err_fn),
-        other => return Err(format!("Unsupported speaker sample format: {other:?}")),
+        SampleFormat::F32 => output_stream_for::<f32>(device, &stream_cfg, channels, sink, err_fn),
+        SampleFormat::I16 => output_stream_for::<i16>(device, &stream_cfg, channels, sink, err_fn),
+        SampleFormat::U16 => output_stream_for::<u16>(device, &stream_cfg, channels, sink, err_fn),
+        SampleFormat::I32 => output_stream_for::<i32>(device, &stream_cfg, channels, sink, err_fn),
+        other => return Err(format!("Format d'échantillonnage de sortie non pris en charge : {other:?}")),
     };
-    res.map_err(|e| format!("Could not open speaker: {e}"))
+    res.map_err(|e| format!("Impossible d'ouvrir la sortie audio : {e}"))
+}
+
+struct Sink {
+    core: Arc<Mutex<DenoiseCore>>,
+    shared: Arc<Shared>,
+    monitor: bool,
 }
 
 fn output_stream_for<T>(
     device: &cpal::Device,
     cfg: &StreamConfig,
     channels: usize,
-    core: Arc<Mutex<DenoiseCore>>,
-    mut err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    sink: Sink,
+    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample + FromMono + Send + 'static,
 {
+    let mut mono: Vec<f32> = Vec::with_capacity(4096);
     device.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -701,16 +944,13 @@ where
             if frames == 0 {
                 return;
             }
-            let mut mono = vec![0.0f32; frames];
-            if let Ok(mut c) = core.lock() {
-                c.pull_output(&mut mono, 1);
+            mono.clear();
+            mono.resize(frames, 0.0);
+            if let Ok(mut c) = sink.core.lock() {
+                c.pull_output(&mut mono, sink.monitor, &sink.shared);
             }
-            for (frame_idx, frame) in data.chunks_mut(channels).enumerate() {
-                let s = mono.get(frame_idx).copied().unwrap_or(0.0);
-                let out = T::from_mono(s);
-                for dst in frame.iter_mut() {
-                    *dst = out;
-                }
+            for (frame, s) in data.chunks_mut(channels).zip(mono.iter()) {
+                frame.fill(T::from_mono(*s));
             }
         },
         err_fn,
@@ -739,6 +979,8 @@ pub struct TakeAnalysis {
     pub vad: f32,
     pub in_rms: f32,
     pub out_rms: f32,
+    /// Automatic gain reached at the end of the take, in dB.
+    pub gain_db: f32,
 }
 
 struct RecShared {
@@ -862,7 +1104,7 @@ fn run_recorder(
 ) -> Result<RecordedAudio, String> {
     let host = cpal::default_host();
     let dev = {
-        let named = find_named(host.input_devices().ok(), mic_name);
+        let named = find_named(&host, true, mic_name);
         named
             .or_else(|| host.default_input_device())
             .ok_or_else(|| "Aucun microphone détecté".to_string())?
@@ -962,108 +1204,70 @@ where
     )
 }
 
-/// Run RNNoise offline over a recorded take with the given shield intensity.
-/// Returns the denoised samples at the same sample rate plus measured stats.
-pub fn analyze_take(raw: &[f32], sample_rate: u32, noise_level: u8) -> TakeAnalysis {
+/// Run the real-time chain offline over a recorded take: RNNoise, aligned mix,
+/// optional automatic gain and lookahead limiter. Returns the processed samples at
+/// the same sample rate plus measured stats.
+pub fn analyze_take(raw: &[f32], sample_rate: u32, noise_level: u8, auto_gain: bool) -> TakeAnalysis {
     let rate = sample_rate.max(8_000);
     let shared = Shared::new(noise_level);
+    shared.auto_gain.store(auto_gain, Ordering::Relaxed);
     let mut core = DenoiseCore::new(rate, rate);
-    // Quiet microphones hurt RNNoise's voice detection: lift very low-level takes
-    // into the denoiser's working range first (up to +24 dB), and keep that gain
-    // in the denoised output so the result is audible on playback.
-    let raw_rms = rms(raw);
-    let pre_gain = if raw_rms > 1e-5 && raw_rms < 0.02 {
-        (0.05 / raw_rms).clamp(1.0, 16.0)
-    } else {
-        1.0
-    };
-    let boosted: Vec<f32> = if pre_gain > 1.0 {
-        raw.iter().map(|s| (s * pre_gain).clamp(-1.0, 1.0)).collect()
-    } else {
-        raw.to_vec()
-    };
-    let mut denoised: Vec<f32> = Vec::with_capacity(raw.len());
-    for chunk in boosted.chunks(4_800) {
+    core.output.offline = true;
+
+    let mut denoised: Vec<f32> = Vec::with_capacity(raw.len() + FRAME * 2);
+    for chunk in raw.chunks(4_800) {
         core.process_input(chunk, &shared);
-        while let Some(s) = core.fifo.pop_front() {
-            denoised.push(s);
-        }
+        denoised.extend(core.output.fifo.drain(..));
     }
-    let stats = shared.snapshot();
-    let n = raw.len().min(denoised.len());
-    // Skip the warm-up frame (dry fade-in) for the energy comparison, which is
-    // done at the original input scale so `removed_pct` stays honest.
-    let skip = FRAME.min(n);
-    let mut e_in = 0f64;
-    let mut e_out = 0f64;
-    for i in skip..n {
-        let a = raw[i] as f64;
-        let b = denoised[i] as f64 / pre_gain as f64;
-        e_in += a * a;
-        e_out += b * b;
-    }
-    let count = n.saturating_sub(skip).max(1) as f64;
-    let in_rms = (e_in / count).sqrt() as f32;
-    let out_rms = (e_out / count).sqrt() as f32;
-    let removed_pct = if e_in > 1e-12 {
-        (((1.0 - e_out / e_in).clamp(0.0, 1.0)) * 100.0) as f32
+    // Flush the chain's latency and trim it so the result lines up with the input.
+    let latency48 = FRAME + core.limiter.len;
+    let latency = (latency48 as u64 * rate as u64 / RN_RATE as u64) as usize;
+    let flush = vec![0.0f32; latency + (rate as usize / 50)];
+    let (total_in, total_mix, vad_sum, frames) =
+        (core.total_in, core.total_mix, core.vad_sum, core.frames_done.saturating_sub(1));
+    let gain_db = core.agc.gain_db;
+    core.process_input(&flush, &shared);
+    denoised.extend(core.output.fifo.drain(..));
+    denoised.drain(..latency.min(denoised.len()));
+    denoised.truncate(raw.len());
+
+    let count = (frames.max(1) as usize * FRAME) as f64;
+    let removed_pct = if total_in > 1e-12 {
+        (((1.0 - total_mix / total_in).clamp(0.0, 1.0)) * 100.0) as f32
     } else {
         0.0
     };
     TakeAnalysis {
+        out_rms: rms(&denoised),
         denoised,
         sample_rate: rate,
         duration_secs: raw.len() as f32 / rate as f32,
         removed_pct,
-        vad: stats.vad,
-        in_rms,
-        out_rms,
+        vad: (vad_sum / frames.max(1) as f64) as f32,
+        in_rms: (total_in / count).sqrt() as f32,
+        gain_db,
     }
 }
 
-/// Playback of a recorded take through the selected speaker, with a live
-/// linear gain (voice boost) applied through a soft limiter.
+/// Playback of a recorded take through the selected speaker.
 pub struct Playback {
-    cursor: Arc<AtomicUsize>,
     alive: Arc<AtomicBool>,
-    gain: Arc<AtomicU32>,
     stop: Option<Sender<()>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Playback {
-    /// Start playback with a fixed linear `gain` (use [`auto_playback_gain`] for
-    /// automatic normalization). The gain can be changed while playing with
-    /// [`Playback::set_gain`].
-    pub fn start(
-        samples: &[f32],
-        sample_rate: u32,
-        spk_name: &str,
-        gain: f32,
-    ) -> Result<Self, String> {
+    pub fn start(samples: &[f32], sample_rate: u32, spk_name: &str) -> Result<Self, String> {
         let data: Vec<f32> = samples.to_vec();
-        let cursor = Arc::new(AtomicUsize::new(0));
         let alive = Arc::new(AtomicBool::new(false));
-        let gain = Arc::new(AtomicU32::new(gain.clamp(1.0, db_to_linear(BOOST_MAX_DB)).to_bits()));
         let (tx, rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let spk = spk_name.to_string();
-        let cursor_thread = cursor.clone();
         let alive_thread = alive.clone();
-        let gain_thread = gain.clone();
         let join = std::thread::Builder::new()
             .name("cv-bench-player".into())
             .spawn(move || {
-                if let Err(e) = run_player(
-                    data,
-                    sample_rate,
-                    &spk,
-                    &ready_tx,
-                    &rx,
-                    &cursor_thread,
-                    &gain_thread,
-                    &alive_thread,
-                ) {
+                if let Err(e) = run_player(data, sample_rate, &spk, &ready_tx, &rx, &alive_thread) {
                     let _ = ready_tx.send(Err(e));
                 }
                 alive_thread.store(false, Ordering::Relaxed);
@@ -1072,9 +1276,7 @@ impl Playback {
 
         match ready_rx.recv_timeout(Duration::from_secs(4)) {
             Ok(Ok(())) => Ok(Self {
-                cursor,
                 alive,
-                gain,
                 stop: Some(tx),
                 join: Some(join),
             }),
@@ -1084,7 +1286,6 @@ impl Playback {
             }
             Err(_) => {
                 let _ = tx.send(());
-                let _ = join.join();
                 Err("La lecture n'a pas démarré à temps".into())
             }
         }
@@ -1092,17 +1293,6 @@ impl Playback {
 
     pub fn is_playing(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
-    }
-
-    /// Change the linear playback gain live (1.0 = no boost, max +40 dB).
-    pub fn set_gain(&self, gain: f32) {
-        let clamped = gain.clamp(1.0, db_to_linear(BOOST_MAX_DB));
-        self.gain.store(clamped.to_bits(), Ordering::Relaxed);
-    }
-
-    /// Current linear playback gain.
-    pub fn gain(&self) -> f32 {
-        f32::from_bits(self.gain.load(Ordering::Relaxed))
     }
 
     /// Stop playback and release the speaker stream.
@@ -1118,7 +1308,6 @@ impl Playback {
             let _ = j.join();
         }
         self.alive.store(false, Ordering::Relaxed);
-        let _ = &self.cursor;
     }
 }
 
@@ -1130,43 +1319,45 @@ impl Drop for Playback {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_player(
     data: Vec<f32>,
     sample_rate: u32,
     spk_name: &str,
     ready: &mpsc::SyncSender<Result<(), String>>,
     stop_rx: &Receiver<()>,
-    cursor: &Arc<AtomicUsize>,
-    gain: &Arc<AtomicU32>,
     alive: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
-    let dev = {
-        let named = find_named(host.output_devices().ok(), spk_name);
-        named
-            .or_else(|| host.default_output_device())
-            .ok_or_else(|| "Aucun haut-parleur détecté".to_string())?
-    };
+    let dev = open_output(&host, spk_name, false)?;
     let cfg = dev
         .default_output_config()
         .map_err(|e| format!("Configuration du haut-parleur indisponible : {e}"))?;
     let out_rate = cfg.sample_rate().0;
     let channels = (cfg.channels() as usize).max(1);
     let mut rs = LinearResampler::new(sample_rate.max(8_000), out_rate);
-    let play = Arc::new(rs.process(&data));
+    let mut limiter = Limiter::new(out_rate);
+    let resampled = rs.process(&data);
+    let lag = limiter.len;
+    let play: Vec<f32> = resampled
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(0.0, lag))
+        .map(|s| limiter.process(s))
+        .skip(lag)
+        .collect();
+    let play = Arc::new(play);
     let total = play.len();
+    let cursor = Arc::new(AtomicUsize::new(0));
     let stream_cfg: StreamConfig = cfg.config();
     let err_alive = alive.clone();
     let err_fn = move |_e: cpal::StreamError| {
         err_alive.store(false, Ordering::Relaxed);
     };
-    let gain_cb = gain.clone();
     let stream = match cfg.sample_format() {
-        SampleFormat::F32 => build_play_stream::<f32>(&dev, &stream_cfg, channels, play, cursor.clone(), gain_cb, err_fn),
-        SampleFormat::I16 => build_play_stream::<i16>(&dev, &stream_cfg, channels, play, cursor.clone(), gain_cb, err_fn),
-        SampleFormat::U16 => build_play_stream::<u16>(&dev, &stream_cfg, channels, play, cursor.clone(), gain_cb, err_fn),
-        SampleFormat::I32 => build_play_stream::<i32>(&dev, &stream_cfg, channels, play, cursor.clone(), gain_cb, err_fn),
+        SampleFormat::F32 => build_play_stream::<f32>(&dev, &stream_cfg, channels, play, cursor.clone(), err_fn),
+        SampleFormat::I16 => build_play_stream::<i16>(&dev, &stream_cfg, channels, play, cursor.clone(), err_fn),
+        SampleFormat::U16 => build_play_stream::<u16>(&dev, &stream_cfg, channels, play, cursor.clone(), err_fn),
+        SampleFormat::I32 => build_play_stream::<i32>(&dev, &stream_cfg, channels, play, cursor.clone(), err_fn),
         other => {
             return Err(format!(
                 "Format d'échantillonnage haut-parleur non pris en charge : {other:?}"
@@ -1200,8 +1391,7 @@ fn build_play_stream<T>(
     channels: usize,
     play: Arc<Vec<f32>>,
     cursor: Arc<AtomicUsize>,
-    gain: Arc<AtomicU32>,
-    mut err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample + FromMono + Send + 'static,
@@ -1209,14 +1399,10 @@ where
     device.build_output_stream(
         cfg,
         move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let g = f32::from_bits(gain.load(Ordering::Relaxed));
             for frame in out.chunks_mut(channels) {
                 let idx = cursor.fetch_add(1, Ordering::Relaxed);
                 let s = play.get(idx).copied().unwrap_or(0.0);
-                let v = T::from_mono(soft_limit(s * g));
-                for dst in frame.iter_mut() {
-                    *dst = v;
-                }
+                frame.fill(T::from_mono(s));
             }
         },
         err_fn,
@@ -1243,11 +1429,9 @@ mod tests {
         }
         assert!((out.len() as i32 - 480).abs() <= 3, "len {}", out.len());
         assert!((out[0] - ramp[0]).abs() < 1e-6);
-        // Monotonic non-decreasing linear interpolation.
         for w in out.windows(2) {
             assert!(w[1] >= w[0] - 1e-6);
         }
-        // Continuity: value at the start of the second block continues the first block.
         let mut down = LinearResampler::new(48_000, 16_000);
         let ones = vec![1.0f32; 480];
         let out = down.process(&ones);
@@ -1260,24 +1444,72 @@ mod tests {
         (((*seed >> 8) as f32) / 16_777_216.0) * 2.0 - 1.0
     }
 
+    /// Harmonic, syllable-modulated signal that RNNoise lets through.
+    fn voice_like(n: usize, amp: f32) -> Vec<f32> {
+        let mut phase = 0.0f32;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / RN_RATE as f32;
+                let f0 = 140.0 + 25.0 * (t * 1.7).sin();
+                phase += std::f32::consts::TAU * f0 / RN_RATE as f32;
+                let mut s = 0.0;
+                for h in 1..=12 {
+                    let hf = h as f32;
+                    let formant = 1.0 + 2.0 * (-((hf * f0 - 700.0) / 300.0).powi(2)).exp();
+                    s += (phase * hf).sin() * formant / hf;
+                }
+                let env = 0.55 + 0.45 * (t * std::f32::consts::TAU * 4.0).sin();
+                s * env * amp * 0.5
+            })
+            .collect()
+    }
+
+    fn run_offline(input: &[f32], shared: &Shared) -> Vec<f32> {
+        let mut core = DenoiseCore::new(RN_RATE, RN_RATE);
+        core.output.offline = true;
+        for block in input.chunks(441) {
+            core.process_input(block, shared);
+        }
+        core.output.fifo.drain(..).collect()
+    }
+
     fn run_core_noise(level: u8, bypass: bool, seconds: f32) -> (NoiseStats, Vec<f32>) {
         let shared = Shared::new(level);
         shared.bypass.store(bypass, Ordering::Relaxed);
-        let mut core = DenoiseCore::new(48_000, 48_000);
         let mut seed = 0x1234_5678u32;
         let total = (48_000.0 * seconds) as usize;
-        let mut fed = 0usize;
-        let mut out = Vec::new();
-        while fed < total {
-            let n = 441.min(total - fed); // unaligned blocks exercise frame accumulation
-            let block: Vec<f32> = (0..n).map(|_| lcg_noise(&mut seed) * 0.05).collect();
-            core.process_input(&block, &shared);
-            let mut sink = vec![0.0f32; n];
-            core.pull_output(&mut sink, 1);
-            out.extend_from_slice(&sink);
-            fed += n;
-        }
+        let input: Vec<f32> = (0..total).map(|_| lcg_noise(&mut seed) * 0.05).collect();
+        let out = run_offline(&input, &shared);
         (shared.snapshot(), out)
+    }
+
+    #[test]
+    fn dry_and_wet_paths_are_aligned() {
+        let input = voice_like(RN_RATE as usize * 2, 0.3);
+        let dry_shared = Shared::new(100);
+        dry_shared.bypass.store(true, Ordering::Relaxed);
+        let dry = run_offline(&input, &dry_shared);
+        let wet = run_offline(&input, &Shared::new(100));
+
+        let start = RN_RATE as usize / 2;
+        let len = RN_RATE as usize / 2;
+        let corr = |lag: isize| -> f64 {
+            let (mut xy, mut xx, mut yy) = (0f64, 0f64, 0f64);
+            for i in start..start + len {
+                let x = dry[i] as f64;
+                let y = wet[(i as isize + lag) as usize] as f64;
+                xy += x * y;
+                xx += x * x;
+                yy += y * y;
+            }
+            xy / (xx * yy).sqrt().max(1e-12)
+        };
+        let best = (-(FRAME as isize)..=FRAME as isize)
+            .max_by(|a, b| corr(*a).partial_cmp(&corr(*b)).unwrap())
+            .unwrap();
+        // RNNoise's internal high-pass filter shifts the phase by a few samples only.
+        assert!(best.abs() <= 8, "wet path lags dry path by {best} samples");
+        assert!(corr(best) > 0.8, "correlation {}", corr(best));
     }
 
     #[test]
@@ -1301,10 +1533,8 @@ mod tests {
     fn noise_only_stays_low_vad_and_silence_is_safe() {
         let shared = Shared::new(90);
         let mut core = DenoiseCore::new(48_000, 48_000);
-        // Pure silence first.
         let zeros = vec![0.0f32; 4800];
         core.process_input(&zeros, &shared);
-        // Then noise for a couple of seconds.
         let mut seed = 7u32;
         for _ in 0..200 {
             let block: Vec<f32> = (0..480).map(|_| lcg_noise(&mut seed) * 0.03).collect();
@@ -1315,11 +1545,150 @@ mod tests {
         assert!(stats.noise_removed > 20, "removed {}%", stats.noise_removed);
     }
 
+    #[test]
+    fn intensity_and_bypass_changes_are_ramped() {
+        let shared = Shared::new(100);
+        let mut core = DenoiseCore::new(RN_RATE, RN_RATE);
+        let block = vec![0.01f32; FRAME];
+        core.process_input(&block, &shared);
+        assert_eq!(core.mix, 1.0);
+        shared.bypass.store(true, Ordering::Relaxed);
+        core.process_input(&block, &shared);
+        assert!(core.mix > 0.4 && core.mix < 0.6, "mix after 10 ms {}", core.mix);
+        core.process_input(&block, &shared);
+        core.process_input(&block, &shared);
+        assert_eq!(core.mix, 0.0);
+        shared.bypass.store(false, Ordering::Relaxed);
+        shared.set_wet(0.4);
+        core.process_input(&block, &shared);
+        assert!((core.mix - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn output_queue_prefills_caps_and_counts_underruns() {
+        let mut q = OutputQueue::new(RN_RATE);
+        let mut out = vec![1.0f32; FRAME];
+        q.push_48k(&[0.5; FRAME]);
+        q.pull(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0), "must wait for prefill");
+        assert_eq!(q.underruns, 0);
+
+        q.push_48k(&[0.5; FRAME * 2]);
+        q.pull(&mut out);
+        assert!(out.iter().all(|s| *s == 0.5));
+
+        q.pull(&mut out);
+        q.pull(&mut out);
+        q.pull(&mut out);
+        assert_eq!(q.underruns, 1);
+        q.pull(&mut out);
+        assert_eq!(q.underruns, 1, "refilling is not a new underrun");
+
+        q.push_48k(&vec![0.5; RN_RATE as usize]);
+        assert!(q.fifo.len() <= RN_RATE as usize / 10);
+    }
+
+    #[test]
+    fn monitor_output_gets_the_same_processed_audio() {
+        let shared = Shared::new(100);
+        let mut core = DenoiseCore::new(RN_RATE, RN_RATE);
+        core.monitor = Some(OutputQueue::new(RN_RATE));
+        core.process_input(&voice_like(FRAME * 4, 0.2), &shared);
+        let mut a = vec![0.0; FRAME];
+        let mut b = vec![0.0; FRAME];
+        core.pull_output(&mut a, false, &shared);
+        core.pull_output(&mut b, true, &shared);
+        assert_eq!(a, b);
+        assert!(peak(&a) > 0.0);
+    }
+
+    #[test]
+    fn auto_gain_follows_speech_and_holds_on_noise() {
+        let mut agc = AutoGain::new();
+        let quiet: Vec<f32> = (0..FRAME).map(|i| (i as f32 * 0.05).sin() * 0.014).collect();
+        for _ in 0..100 {
+            agc.process(&mut quiet.clone(), 0.1, true);
+        }
+        assert_eq!(agc.gain_db, 0.0, "noise must not raise the gain");
+
+        for _ in 0..500 {
+            agc.process(&mut quiet.clone(), 0.9, true);
+        }
+        let raised = agc.gain_db;
+        assert!(raised > 15.0 && raised <= AGC_MAX_DB, "gain {raised}");
+        let mut frame = quiet.clone();
+        agc.process(&mut frame, 0.9, true);
+        assert!((linear_to_db(rms(&frame)) - AGC_TARGET_DB).abs() < 1.0);
+
+        for _ in 0..100 {
+            agc.process(&mut vec![0.0; FRAME], 0.0, true);
+        }
+        assert!((agc.gain_db - raised).abs() < 0.1, "gain must hold outside speech");
+
+        for _ in 0..100 {
+            agc.process(&mut quiet.clone(), 0.9, false);
+        }
+        assert_eq!(agc.gain_db, 0.0);
+
+        let mut loud = AutoGain::new();
+        let hot: Vec<f32> = (0..FRAME).map(|i| (i as f32 * 0.05).sin() * 0.7).collect();
+        for _ in 0..100 {
+            loud.process(&mut hot.clone(), 0.9, true);
+        }
+        assert_eq!(loud.gain_db, AGC_MIN_DB);
+    }
+
+    #[test]
+    fn limiter_is_transparent_below_ceiling_and_holds_peaks() {
+        let mut lim = Limiter::new(RN_RATE);
+        let l = lim.len;
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.03).sin() * 0.5).collect();
+        let out: Vec<f32> = input.iter().map(|&s| lim.process(s)).collect();
+        for i in l..input.len() {
+            assert!((out[i] - input[i - l]).abs() < 1e-5);
+        }
+
+        let mut lim = Limiter::new(RN_RATE);
+        let mut hot: Vec<f32> = (0..9600).map(|i| (i as f32 * 0.03).sin() * 0.2).collect();
+        for s in &mut hot[2400..2600] {
+            *s *= 15.0;
+        }
+        let out: Vec<f32> = hot.iter().map(|&s| lim.process(s)).collect();
+        assert!(peak(&out) <= LIMIT_CEILING);
+        // Gain ramps down before the peak arrives.
+        let before = 2400 + l - 10;
+        assert!(out[before].abs() < hot[before - l].abs() * 0.5);
+        // And recovers after the release time.
+        let after = 2600 + l + 6000;
+        assert!(out[after].abs() > hot[after - l].abs() * 0.5);
+    }
+
+    #[test]
+    fn engine_output_stays_under_the_ceiling() {
+        let shared = Shared::new(100);
+        shared.bypass.store(true, Ordering::Relaxed);
+        shared.auto_gain.store(true, Ordering::Relaxed);
+        let out = run_offline(&voice_like(RN_RATE as usize, 1.0).iter().map(|s| s.clamp(-1.0, 1.0)).collect::<Vec<_>>(), &shared);
+        assert!(peak(&out) <= LIMIT_CEILING);
+    }
+
     /// Hardware probe: `cargo test probe_noise_engine -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn probe_noise_engine() {
-        match NoiseEngine::start("", "", 90) {
+        let outputs: Vec<String> = crate::audio::list_devices(&cpal::default_host(), false)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let cable = crate::audio::virtual_cables(&outputs).into_iter().next();
+        let route = Route {
+            mic: String::new(),
+            to_calls: cable.is_some(),
+            output: cable.clone().unwrap_or_default(),
+            monitor: None,
+        };
+        println!("route: {route:?}");
+        match NoiseEngine::start(route, 90, false, true) {
             Ok(engine) => {
                 std::thread::sleep(Duration::from_millis(2500));
                 let stats = engine.stats();
@@ -1343,13 +1712,8 @@ mod tests {
     fn offline_analysis_reduces_noise_and_keeps_length() {
         let mut seed = 0x2468_ACE1u32;
         let raw: Vec<f32> = (0..48_000 * 2).map(|_| lcg_noise(&mut seed) * 0.06).collect();
-        let take = analyze_take(&raw, 48_000, 100);
-        assert!(
-            (take.denoised.len() as i32 - raw.len() as i32).abs() <= 480,
-            "len {} vs {}",
-            take.denoised.len(),
-            raw.len()
-        );
+        let take = analyze_take(&raw, 48_000, 100, false);
+        assert_eq!(take.denoised.len(), raw.len());
         assert!(take.removed_pct >= 30.0, "removed {}%", take.removed_pct);
         assert!(take.vad < 0.5, "vad {}", take.vad);
         assert!((take.duration_secs - 2.0).abs() < 0.01);
@@ -1359,6 +1723,18 @@ mod tests {
             take.in_rms,
             take.out_rms
         );
+    }
+
+    #[test]
+    fn offline_analysis_uses_the_auto_gain_chain() {
+        let raw = voice_like(RN_RATE as usize * 4, 0.03);
+        let plain = analyze_take(&raw, RN_RATE, 100, false);
+        let levelled = analyze_take(&raw, RN_RATE, 100, true);
+        assert_eq!(plain.gain_db, 0.0);
+        assert!(levelled.gain_db > 6.0, "gain {} vad {}", levelled.gain_db, levelled.vad);
+        assert!(levelled.out_rms > plain.out_rms * 1.5);
+        assert!((levelled.removed_pct - plain.removed_pct).abs() < 0.01);
+        assert!(peak(&levelled.denoised) <= LIMIT_CEILING);
     }
 
     /// Bench hardware probe: `cargo test probe_bench_capture -- --ignored --nocapture`.
@@ -1379,15 +1755,12 @@ mod tests {
             level
         );
         assert!(audio.samples.len() > (audio.sample_rate as usize) / 2);
-        let take = analyze_take(&audio.samples, audio.sample_rate, 90);
+        let take = analyze_take(&audio.samples, audio.sample_rate, 90, true);
         println!(
-            "offline rnnoise: removed {:.1}% vad {:.2} in_rms {:.4} out_rms {:.4}",
-            take.removed_pct, take.vad, take.in_rms, take.out_rms
+            "offline rnnoise: removed {:.1}% vad {:.2} in_rms {:.4} out_rms {:.4} gain {:.1} dB",
+            take.removed_pct, take.vad, take.in_rms, take.out_rms, take.gain_db
         );
-        let gain = auto_playback_gain(&take.denoised);
-        println!("auto playback boost: +{:.1} dB", 20.0 * gain.log10());
-        let pb = Playback::start(&take.denoised, take.sample_rate, "", gain)
-            .expect("playback should start");
+        let pb = Playback::start(&take.denoised, take.sample_rate, "").expect("playback should start");
         assert!(pb.is_playing());
         std::thread::sleep(Duration::from_millis(300));
         pb.stop();
@@ -1395,89 +1768,13 @@ mod tests {
     }
 
     #[test]
-    fn soft_limit_is_transparent_below_knee_and_bounded() {
-        assert!((soft_limit(0.5) - 0.5).abs() < 1e-6);
-        assert!((soft_limit(-0.8) + 0.8).abs() < 1e-6);
-        assert!(soft_limit(5.0) <= 1.0 && soft_limit(5.0) > 0.8);
-        assert!(soft_limit(-5.0) >= -1.0 && soft_limit(-5.0) < -0.8);
-    }
-
-    #[test]
-    fn auto_playback_gain_boosts_quiet_takes_and_keeps_headroom() {
-        let quiet: Vec<f32> = (0..4_800)
-            .map(|i| (i as f32 * 0.05).sin() * 0.002)
-            .collect();
-        let g = auto_playback_gain(&quiet);
-        assert!(g > 10.0, "quiet take should be boosted, got {g}");
-        assert!(rms(&quiet) * g <= PLAYBACK_TARGET_RMS * 1.01);
-        assert!(peak(&quiet) * g <= 2.0 + 1e-4);
-        // A loud take is not made louder.
-        let loud: Vec<f32> = (0..4_800)
-            .map(|i| (i as f32 * 0.05).sin() * 0.6)
-            .collect();
-        assert_eq!(auto_playback_gain(&loud), 1.0);
-        // Silence stays at unity (nothing to amplify).
-        assert_eq!(auto_playback_gain(&vec![0.0f32; 100]), 1.0);
-    }
-
-    #[test]
-    fn boost_scales_engine_output_up_to_the_limiter() {
-        let dry = vec![0.1f32; 4_800];
-        let shared = Shared::new(100);
-        shared.bypass.store(true, Ordering::Relaxed);
-        let mut core = DenoiseCore::new(48_000, 48_000);
-        core.process_input(&dry, &shared);
-        let mut flat = vec![0.0f32; 4_800];
-        core.pull_output(&mut flat, 1);
-        let last = *flat.last().unwrap();
-        assert!((last - 0.1).abs() < 0.01, "bypass unity, got {last}");
-
-        // +12 dB on the same bypassed signal -> ~0.4 sample.
-        let shared2 = Shared::new(100);
-        shared2.bypass.store(true, Ordering::Relaxed);
-        shared2.set_boost(db_to_linear(12.0));
-        let mut core2 = DenoiseCore::new(48_000, 48_000);
-        core2.process_input(&dry, &shared2);
-        let mut boosted = vec![0.0f32; 4_800];
-        core2.pull_output(&mut boosted, 1);
-        let last2 = *boosted.last().unwrap();
-        assert!((last2 - 0.4).abs() < 0.04, "+12 dB should be ~0.4, got {last2}");
-
-        // Huge input with max boost is soft-limited, never above 1.0.
-        let hot = vec![0.8f32; 4_800];
-        let shared3 = Shared::new(100);
-        shared3.bypass.store(true, Ordering::Relaxed);
-        shared3.set_boost(db_to_linear(BOOST_MAX_DB));
-        let mut core3 = DenoiseCore::new(48_000, 48_000);
-        core3.process_input(&hot, &shared3);
-        let mut out = vec![0.0f32; 4_800];
-        core3.pull_output(&mut out, 1);
-        assert!(out.iter().all(|s| s.abs() <= 1.0));
-    }
-
-    #[test]
-    fn quiet_take_is_lifted_before_rnnoise_and_kept_audible() {
-        let mut seed = 0x0BAD_F00Du32;
-        let raw: Vec<f32> = (0..48_000).map(|_| lcg_noise(&mut seed) * 0.0012).collect();
-        let take = analyze_take(&raw, 48_000, 90);
-        assert!(take.in_rms > 0.0003 && take.in_rms < 0.002);
-        assert!(
-            take.out_rms > 0.0,
-            "denoised output should not be silent"
-        );
-        assert!(take.removed_pct >= 20.0, "removed {}%", take.removed_pct);
-        // The denoised buffer is boosted compared to the raw capture.
-        assert!(peak(&take.denoised) > peak(&raw) * 4.0);
-    }
-
-    #[test]
     fn offline_analysis_handles_resampled_input() {
         let mut seed = 0x1357_9BDFu32;
         let raw: Vec<f32> = (0..44_100).map(|_| lcg_noise(&mut seed) * 0.05).collect();
-        let take = analyze_take(&raw, 44_100, 90);
+        let take = analyze_take(&raw, 44_100, 90, false);
         assert_eq!(take.sample_rate, 44_100);
         assert!(
-            (take.denoised.len() as i32 - raw.len() as i32).abs() <= 128,
+            (take.denoised.len() as i32 - raw.len() as i32).abs() <= 8,
             "len {}",
             take.denoised.len()
         );

@@ -2,7 +2,7 @@
 name = "clearvoice-local"
 version = "1.0.0"
 edition = "2021"
-description = "ClearVoice Local - on-device noise cancellation controls, meeting notes and a local LLM assistant"
+description = "AlloPro Écoute - on-device noise cancellation, meeting notes and a local LLM assistant"
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
